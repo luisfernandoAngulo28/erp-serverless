@@ -12,12 +12,17 @@ class ApiConfig {
 
   // ── URL del servidor IA LOCAL (Ollama en tu PC con gemma-erp) ──────────────
   // IP WiFi de la PC: 192.168.0.7 — celular y PC deben estar en el mismo WiFi
-  static const String IA_URL_LOCAL = 'http://192.168.0.7:11434';
+  static const String IA_URL_LOCAL = 'https://da38ee3431f028.lhr.life';
 
   // ── Cambia a true para usar el modelo LOCAL, false para usar EC2 ────────────
   static const bool useLocalIA = true;
 
   static String get IA_URL => useLocalIA ? IA_URL_LOCAL : IA_URL_EC2;
+
+  // ── Gemini API Key ───────────────────────────────────────────────────────────
+  // Obtener en: https://aistudio.google.com/app/apikey (gratuito)
+  // Modelo usado: gemini-1.5-flash (rápido y gratuito para desarrollo)
+  static const String geminiApiKey = 'AIzaSyBoiw7vUsWVFwcutmmvHbTYiewgTbkFijk';
 
   // ── Headers por defecto ──────────────────────────────────────────────────────
   static Map<String, String> get headers => {

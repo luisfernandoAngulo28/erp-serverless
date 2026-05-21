@@ -1,15 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Permisos de Internet para conectarse al API Gateway y servidor IA -->
+    <!-- Permisos de Internet para conectarse al API Gateway de AWS -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Permiso de micrófono para entrada por voz -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Lectura de almacenamiento externo (≤ Android 12) -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- Android 11+ (API 30+): acceso completo a almacenamiento externo para leer el modelo GGUF
+         desde /storage/emulated/0/Download/ sin necesidad de copiarlo -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        android:minSdkVersion="30" />
+
+    <!-- Android 13+: acceso a archivos multimedia (necesario en algunos dispositivos) -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_IMAGES"
+        android:minSdkVersion="33" />
 
     <application
         android:label="ERP Serverless"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
-        android:usesCleartextTraffic="true">
-        <!-- usesCleartextTraffic=true permite HTTP (no solo HTTPS) en desarrollo -->
+        android:usesCleartextTraffic="true"
+        android:requestLegacyExternalStorage="true">
+        <!-- usesCleartextTraffic=true permite HTTP en desarrollo -->
+        <!-- requestLegacyExternalStorage=true para acceso a Downloads en Android ≤10 -->
 
         <activity
             android:name=".MainActivity"

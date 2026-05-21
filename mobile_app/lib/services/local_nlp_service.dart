@@ -25,8 +25,6 @@ class LocalNlpService {
   }
 
   // ── Extracción de número ──────────────────────────────────────────────────────
-  static double? _num(String s) => double.tryParse(
-      RegExp(r'\d+\.?\d*').firstMatch(s)?.group(0) ?? '');
 
   // ── Punto de entrada principal ────────────────────────────────────────────────
 
@@ -109,14 +107,42 @@ class LocalNlpService {
     return resultado.isEmpty ? [texto] : resultado;
   }
 
+  // ── Filtro de saludos (ignora palabras de cortesía al inicio) ───────────────
+  String _quitarSaludo(String seg) {
+    const saludos = [
+      'hola', 'hello', 'hi', 'buenos dias', 'buenas tardes', 'buenas noches',
+      'buenas', 'hey', 'buen dia', 'saludos', 'por favor', 'porfavor',
+      'me puedes', 'puedes', 'podrias', 'me creas', 'crea un', 'crea una',
+      'quiero que', 'necesito que', 'me ayudas a', 'me ayudas con',
+    ];
+    String limpio = seg.trim();
+    final nLimpio = _norm(limpio);
+    for (final s in saludos) {
+      if (nLimpio.startsWith(s)) {
+        limpio = limpio.substring(s.length).trim();
+        // quita comas o espacios adicionales
+        limpio = limpio.replaceFirst(RegExp(r'^[,\s]+'), '');
+        break;
+      }
+    }
+    return limpio;
+  }
+
   // ── Parser por segmento (ES + EN) ───────────────────────────────────────────
   Map<String, dynamic>? _parsearSegmento(String seg) {
+    // Primero quitamos saludos/cortesías del inicio
+    seg = _quitarSaludo(seg);
     final n = _norm(seg);
 
     // ── CLIENTE / CLIENT ───────────────────────────────────────────────────────
     if (_contieneAlguna(n, [
       'registrar cliente', 'crear cliente', 'nuevo cliente', 'agregar cliente',
-      'register client', 'create client', 'add client', 'new client', 'register customer', 'create customer', 'add customer',
+      // Variantes naturales con "usuario"
+      'registrar usuario', 'crear usuario', 'nuevo usuario', 'agregar usuario',
+      'crea usuario', 'crea cliente', 'registra cliente', 'registra usuario',
+      // Inglés
+      'register client', 'create client', 'add client', 'new client',
+      'register customer', 'create customer', 'add customer', 'add user', 'create user',
     ])) return _parsearCrearCliente(seg);
 
     if (_contieneAlguna(n, [
@@ -198,6 +224,7 @@ class LocalNlpService {
     // ── VENTA / SALE ───────────────────────────────────────────────────────────
     if (_contieneAlguna(n, [
       'registrar venta', 'nueva venta', 'hacer venta', 'venta de', 'vender',
+      'vendele', 'vende', 'vendele un', 'vende un', 'vende una',  // variantes coloquiales
       'create sale', 'register sale', 'make sale', 'sell product',
       'sale for', 'sale of', 'create a sale', 'register a sale',
     ])) return _parsearRegistrarVenta(seg);
@@ -222,10 +249,20 @@ class LocalNlpService {
 
   Map<String, dynamic> _parsearCrearCliente(String seg) {
     final stopWords = {
-      'registrar', 'crear', 'nuevo', 'agregar', 'añadir', 'cliente',
+      'registrar', 'registra', 'crear', 'crea', 'nuevo', 'agregar', 'añadir',
+      'cliente', 'usuario', 'user',                          // ← "usuario" ignorado
       'register', 'create', 'add', 'new', 'client', 'customer',
-      'nombre', 'apellido', 'email', 'telefono', 'tel', 'name', 'lastname', 'phone',
+      'nombre', 'apellido', 'email', 'correo',               // ← "correo" ignorado
+      'telefono', 'celular', 'tel', 'cel',                   // ← "celular" ignorado
+      'name', 'lastname', 'phone', 'con', 'el', 'la', 'de',
     };
+
+    // Limpiar prefijos de campo como "correo:" o "celular:" antes de extraer
+    seg = seg.replaceAll(RegExp(r'correo\s*:\s*', caseSensitive: false), ' ');
+    seg = seg.replaceAll(RegExp(r'celular\s*:\s*', caseSensitive: false), ' ');
+    seg = seg.replaceAll(RegExp(r'tel\s*:\s*', caseSensitive: false), ' ');
+    seg = seg.replaceAll(RegExp(r'email\s*:\s*', caseSensitive: false), ' ');
+
 
     // Extraer email si está presente
     final emailMatch = RegExp(r'[\w.+-]+@[\w-]+\.\w+').firstMatch(seg);
@@ -352,7 +389,7 @@ class LocalNlpService {
 
     return _accion('compra', 'registrar', {
       'producto': prod ?? '',
-      'cantidad': (cantidad is double) ? cantidad.toInt() : cantidad,
+      'cantidad': cantidad.toInt(),
       if (precio != null) 'precio': precio,
       if (proveedor != null) 'proveedor': proveedor,
       if (clienteNombre != null) 'clienteNombre': clienteNombre,
@@ -368,7 +405,7 @@ class LocalNlpService {
         _extraerPrimerNumeroLuegoDe(n, 'sale of') ?? 1;
     final precio = _extraerNumeroTras(n, ['precio', 'price', 'bs', 'bolivianos', 'usd', 'a', 'valor', 'value']);
     final prod = _extraerProductoEntre(n,
-        ['sale for product', 'venta de', 'vender', 'sell', 'de'],
+        ['sale for product', 'venta de', 'vender', 'vendele', 'vende', 'sell', 'de'],
         ['cantidad', 'quantity', 'precio', 'price', 'bs', 'usd', 'unidades', 'units', r'\d',
          'customer', 'client', 'cliente']);
     // Cliente por nombre: "Customer Juan" / "cliente Juan"
@@ -380,7 +417,7 @@ class LocalNlpService {
 
     return _accion('venta', 'registrar', {
       'producto': prod ?? '',
-      'cantidad': (cantidad is double) ? cantidad.toInt() : cantidad,
+      'cantidad': cantidad.toInt(),
       if (precio != null) 'precio': precio,
       if (clienteNombre != null) 'clienteNombre': clienteNombre,
       'moneda': moneda,

@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 import '../../models/ia_message.dart';
 import '../../services/ia_service.dart';
+import '../../services/on_device_llm_service.dart';
 import '../../services/tool_action_executor.dart';
+import '../../services/whisper_service.dart';
 
 class IaChatScreen extends StatefulWidget {
   const IaChatScreen({super.key});
@@ -22,7 +25,27 @@ class _IaChatScreenState extends State<IaChatScreen> {
   bool _iaOnline = false;
   bool _checkingHealth = true;
   bool _cargando = false;
-  bool _autoEjecutar = true; // Ejecuta automáticamente en el ERP sin confirmación
+
+  // ── Estado del modelo on-device ──────────────────────────────────────────────
+  bool _modeloListo = false;          // true si el GGUF es accesible
+  bool _modeloCargando = false;       // true mientras se detecta o copia
+  bool _detectando = false;           // true durante auto-detección
+  double _progresoCopia = 0.0;        // progreso de copia [0.0 - 1.0]
+
+  // ── Fallback: cuando llama_cpp_dart falla (libmtmd.so) ──────────────────────
+  bool _fallbackActivo = false;       // true si on-device falló → usando Parser
+  String _fallbackMensaje = '';       // mensaje de error para mostrar al usuario
+
+  // ── Voz nativa (speech_to_text) ──────────────────────────────────────────
+  final stt.SpeechToText _speech = stt.SpeechToText();
+  bool _escuchando = false;
+  bool _speechDisponible = false;
+
+  // ── Whisper (HuggingFace) ────────────────────────────────────────────────
+  final WhisperService _whisper = WhisperService();
+  bool _whisperGrabando = false;
+  bool _whisperTranscribiendo = false;
+  double _whisperVolumen = 0.0;
 
   // Prompts de ejemplo del proyecto
   static const _ejemplos = [
@@ -45,15 +68,238 @@ class _IaChatScreenState extends State<IaChatScreen> {
   @override
   void initState() {
     super.initState();
-    // Modo local por defecto — corre 100% en el dispositivo móvil
-    _service.modoActivo = IaMode.local;
+    // ━ ReAct via LLM on-device: Gemma corre directamente en el teléfono (sin servidor)
+    _service.modoActivo = IaMode.onDevice;
+
+    // Callback: si llama_cpp_dart falla (ej: libmtmd.so), la UI muestra el fallback
+    _service.onFallbackToParser = (mensaje) {
+      if (mounted) {
+        setState(() {
+          _fallbackActivo = true;
+          _fallbackMensaje = mensaje;
+        });
+      }
+    };
+
     _checkHealth();
+    _inicializarVoz();
+    _inicializarWhisper();
+    _verificarModelo();
   }
+
+  /// Verifica si el modelo GGUF ya está disponible en alguna ubicación conocida.
+  /// Primero sin pedir permisos (copia previa o prefs). Si falla, intenta
+  /// con permisos de almacenamiento externo (auto-detección en Downloads).
+  Future<void> _verificarModelo() async {
+    // Intento rápido sin permisos
+    final disponible = await OnDeviceLlmService.modeloDisponible();
+    if (disponible) {
+      if (mounted) setState(() => _modeloListo = true);
+      _service.warmUp();
+      return;
+    }
+
+    // Auto-detección con permisos (busca en /storage/emulated/0/Download/)
+    if (mounted) setState(() => _detectando = true);
+    final detectado = await OnDeviceLlmService.autoDetectarConPermisos();
+    if (mounted) {
+      setState(() {
+        _detectando = false;
+        _modeloListo = detectado;
+      });
+    }
+    if (detectado) _service.warmUp();
+  }
+
+  /// Detecta automáticamente o abre el file picker para seleccionar el .gguf.
+  Future<void> _cargarModelo() async {
+    setState(() { _modeloCargando = true; _progresoCopia = 0.0; });
+
+    // 1. Intentar auto-detección con permisos primero
+    final detectado = await OnDeviceLlmService.autoDetectarConPermisos();
+    if (detectado) {
+      if (mounted) {
+        setState(() { _modeloCargando = false; _modeloListo = true; });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('✅ Modelo detectado en Descargas',
+                style: GoogleFonts.inter(color: Colors.white)),
+            backgroundColor: const Color(0xFF1A3A2A),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        _service.warmUp();
+      }
+      return;
+    }
+
+    // 2. Si no se detectó, abrir file picker con progreso de copia
+    _service.configurarProgresoCopia(
+      (p) { if (mounted) setState(() => _progresoCopia = p); },
+    );
+
+    final ok = await _service.seleccionarModelo();
+
+    if (mounted) {
+      setState(() {
+        _modeloCargando = false;
+        _modeloListo = ok;
+        _progresoCopia = 0.0;
+      });
+      if (ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('✅ Modelo cargado correctamente',
+                style: GoogleFonts.inter(color: Colors.white)),
+            backgroundColor: const Color(0xFF1A3A2A),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        _service.warmUp();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('❌ No se encontró ni seleccionó el modelo',
+                style: GoogleFonts.inter(color: Colors.white)),
+            backgroundColor: const Color(0xFF3A1A1A),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _inicializarVoz() async {
+    final disponible = await _speech.initialize(
+      onError: (e) => setState(() => _escuchando = false),
+      onStatus: (s) {
+        if (s == 'done' || s == 'notListening') {
+          setState(() => _escuchando = false);
+          // Si capturó texto, enviar automáticamente
+          final texto = _ctrl.text.trim();
+          if (texto.isNotEmpty) _enviar();
+        }
+      },
+    );
+    setState(() => _speechDisponible = disponible);
+  }
+
+  /// Inicializa Whisper (solicita permiso de micrófono para grabación).
+  Future<void> _inicializarWhisper() async {
+    _whisper.onEstadoGrabacion = (grabando) {
+      if (mounted) setState(() => _whisperGrabando = grabando);
+    };
+    _whisper.onVolumen = (vol) {
+      if (mounted) setState(() => _whisperVolumen = vol);
+    };
+    await WhisperService.solicitarPermisos();
+  }
+
+  Future<void> _escucharVoz() async {
+    if (!_speechDisponible) return;
+
+    if (_escuchando) {
+      // Detener grabación
+      await _speech.stop();
+      setState(() => _escuchando = false);
+      return;
+    }
+
+    setState(() {
+      _escuchando = true;
+      _ctrl.clear(); // limpia campo para mostrar lo que se escucha
+    });
+
+    await _speech.listen(
+      onResult: (result) {
+        setState(() => _ctrl.text = result.recognizedWords);
+        // Mover cursor al final
+        _ctrl.selection = TextSelection.fromPosition(
+          TextPosition(offset: _ctrl.text.length),
+        );
+      },
+      listenOptions: stt.SpeechListenOptions(
+        localeId: 'es_BO',           // Español Bolivia — fallback: 'es_ES'
+        pauseFor: const Duration(seconds: 3),
+        listenFor: const Duration(seconds: 30),
+      ),
+    );
+  }
+
+  /// Flujo Whisper (HuggingFace):
+  ///   1. Si ya está grabando → detener → transcribir → mostrar resultado.
+  ///   2. Si no está grabando → iniciar grabación (máx. 10 segundos).
+  Future<void> _escucharWhisper() async {
+    if (_whisperGrabando) {
+      // Detener y transcribir
+      final rutaArchivo = await _whisper.detenerGrabacion();
+      if (rutaArchivo == null) return;
+
+      setState(() => _whisperTranscribiendo = true);
+
+      try {
+        final texto = await _whisper.transcribir(rutaArchivo);
+        if (mounted) {
+          setState(() {
+            _whisperTranscribiendo = false;
+            if (texto != null && texto.isNotEmpty) {
+              _ctrl.text = texto;
+              _ctrl.selection = TextSelection.fromPosition(
+                TextPosition(offset: texto.length),
+              );
+            }
+          });
+          // Auto-enviar si hay texto
+          if (texto != null && texto.isNotEmpty) _enviar();
+        }
+      } catch (e) {
+        if (mounted) {
+          setState(() => _whisperTranscribiendo = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '❌ Whisper: No se pudo transcribir. Verifica tu token HF.',
+                style: GoogleFonts.inter(color: Colors.white, fontSize: 12),
+              ),
+              backgroundColor: const Color(0xFF3A1A1A),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+      }
+      return;
+    }
+
+    // Iniciar grabación
+    _ctrl.clear();
+    final iniciado = await _whisper.iniciarGrabacion();
+    if (!iniciado && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '🎙 Whisper: No se pudo acceder al micrófono.',
+            style: GoogleFonts.inter(color: Colors.white, fontSize: 12),
+          ),
+          backgroundColor: const Color(0xFF3A1A1A),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    // Auto-detener después de 10 segundos (longitud máxima sugerida)
+    Future.delayed(const Duration(seconds: 10), () {
+      if (_whisperGrabando && mounted) _escucharWhisper();
+    });
+  }
+
 
   @override
   void dispose() {
     _ctrl.dispose();
     _scrollCtrl.dispose();
+    _speech.stop();
+    _whisper.dispose();
     super.dispose();
   }
 
@@ -62,160 +308,81 @@ class _IaChatScreenState extends State<IaChatScreen> {
     setState(() { _iaOnline = ok; _checkingHealth = false; });
   }
 
+  // ━ Flujo principal: ReAct loop ───────────────────────────────────────────────
+
+  /// Envía el prompt al bucle ReAct:
+  /// LLM lee specs OpenAPI → decide herramienta → ejecuta HTTP real →
+  /// inyecta resultado en contexto → LLM decide siguiente acción → repite.
   Future<void> _enviar([String? textoFijo]) async {
     final texto = (textoFijo ?? _ctrl.text).trim();
-    if (texto.isEmpty) return;
+    if (texto.isEmpty || _cargando) return;
 
     _ctrl.clear();
-    setState(() { _messages.add(IaMessage.user(texto)); });
-
-    // En modo Ollama pre-filtramos con keywords; en modo local el NLP valida solo
-    if (_service.modoActivo == IaMode.ollama && !_esComandoErp(texto)) {
-      setState(() {
-        _messages.add(IaMessage.error(
-          'Solo proceso instrucciones ERP. Prueba: "registrar cliente", "listar productos", "actualizar stock"...'
-        ));
-      });
-      _scrollToBottom();
-      return;
-    }
-
-    setState(() { _cargando = true; _messages.add(IaMessage.loading()); });
+    setState(() {
+      _messages.add(IaMessage.user(texto));
+      _cargando = true;
+      _messages.add(IaMessage.loading());
+    });
     _scrollToBottom();
 
     try {
-      final respuesta = await _service.inferir(texto);
-      setState(() {
-        _messages.removeLast();
-        _messages.add(respuesta);
-        _cargando = false;
-      });
-      _scrollToBottom();
+      final resultados = await _service.ejecutarReAct(
+        texto,
+        executor: _executor,
+        onStep: (stepMsg, esDecisionLlm) {
+          if (!mounted) return;
+          setState(() {
+            // Quitar el loader anterior
+            _messages.removeWhere((m) => m.isLoading);
 
-      if (respuesta.hasStructuredData && mounted) {
-        await _ofrecerEjecucion(respuesta);
-      } else if (!respuesta.hasStructuredData && mounted) {
-        setState(() {
+            if (esDecisionLlm) {
+              // Burbuja "pensando": muestra qué herramienta eligió el LLM
+              _messages.add(IaMessage.pensando(stepMsg));
+            } else {
+              // Burbuja de resultado de esa herramienta
+              // (se agrega al finalizar la ejecución HTTP)
+            }
+            // Mostrar loading mientras se ejecuta la herramienta o el siguiente Thought
+            _messages.add(IaMessage.loading());
+          });
+          _scrollToBottom();
+        },
+      );
+
+      // Quitar loader final y mostrar todos los resultados
+      setState(() {
+        _messages.removeWhere((m) => m.isLoading);
+        _cargando = false;
+        for (final r in resultados) {
+          _messages.add(
+            r.exito ? IaMessage.resultado(r.mensaje) : IaMessage.error(r.mensaje),
+          );
+        }
+        // Si no hubo resultados, fue algo no-ERP
+        if (resultados.isEmpty) {
           _messages.add(IaMessage.error(
-            'No reconocí una instrucción ERP válida. Prueba: "registrar cliente Juan Lopez", "listar productos", "compra de arroz 10 unidades a 15 bolivianos".'
+            'No reconocí una instrucción ERP. Prueba: "registrar cliente Juan Lopez", '
+            '"listar productos", "compra de arroz 10 unidades a 15 bolivianos".',
           ));
-        });
-        _scrollToBottom();
-      }
+        }
+      });
     } catch (e) {
       final esTimeout = e.toString().contains('TimeoutException') ||
           e.toString().contains('Future not completed');
       setState(() {
-        _messages.removeLast();
+        _messages.removeWhere((m) => m.isLoading);
         _cargando = false;
         _messages.add(IaMessage.error(
           esTimeout
-              ? '⏱️ El modelo tardó demasiado. Intenta de nuevo.'
-              : e.toString(),
+              ? '⏱️ El modelo tardó demasiado. Verifica que Ollama esté activo en la PC (WiFi).'
+              : 'Error ReAct: $e',
         ));
       });
-      _scrollToBottom();
-    }
-  }
-
-  /// Pre-filtro ERP para modo Ollama (en modo local siempre retorna true).
-  bool _esComandoErp(String texto) {
-    final t = texto.toLowerCase();
-    const keywords = [
-      'registrar', 'crear', 'listar', 'mostrar', 'ver', 'actualizar',
-      'eliminar', 'borrar', 'consultar', 'compra', 'venta', 'producto',
-      'cliente', 'inventario', 'stock', 'precio', 'proveedor', 'recibir',
-      'cancelar', 'reporte', 'movimiento', 'alerta',
-    ];
-    return keywords.any((k) => t.contains(k));
-  }
-
-  /// Ejecuta acciones ERP: auto-ejecución directa si [_autoEjecutar] está ON.
-  Future<void> _ofrecerEjecucion(IaMessage msg) async {
-    final acciones = msg.parsedJsonList ??
-        (msg.parsedJson != null ? [msg.parsedJson!] : <Map<String, dynamic>>[]);
-    if (acciones.isEmpty) return;
-
-    if (_autoEjecutar) {
-      // ── Ejecución directa sin diálogo (modo demo) ──
-      await _ejecutarAcciones(acciones);
-      return;
-    }
-
-    // ── Diálogo de confirmación (modo manual) ──
-    final confirmar = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: const Color(0xFF1E1E2E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Row(children: [
-          const Icon(Icons.electric_bolt_rounded, color: Color(0xFF6C63FF), size: 20),
-          const SizedBox(width: 8),
-          Flexible(child: Text(
-            acciones.length > 1 ? 'Ejecutar ${acciones.length} acciones' : 'Ejecutar acción',
-            style: GoogleFonts.inter(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 16),
-          )),
-        ]),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('¿Confirmas ejecutar en el ERP?',
-                style: GoogleFonts.inter(color: const Color(0xFF8A8AA0), fontSize: 13)),
-            const SizedBox(height: 12),
-            ...acciones.map((a) => Container(
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: const Color(0xFF6C63FF).withOpacity(0.1),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFF6C63FF).withOpacity(0.3)),
-              ),
-              child: Text('${a['tool']} → ${a['action']}',
-                style: GoogleFonts.jetBrainsMono(
-                    fontSize: 12, color: const Color(0xFF6C63FF), fontWeight: FontWeight.w600)),
-            )),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text('Cancelar', style: GoogleFonts.inter(color: const Color(0xFF8A8AA0))),
-          ),
-          ElevatedButton.icon(
-            onPressed: () => Navigator.pop(context, true),
-            icon: const Icon(Icons.play_arrow_rounded, size: 18),
-            label: Text('Ejecutar', style: GoogleFonts.inter(fontWeight: FontWeight.w700)),
-          ),
-        ],
-      ),
-    );
-    if (confirmar != true || !mounted) return;
-    await _ejecutarAcciones(acciones);
-  }
-
-  /// Envía las acciones al API Gateway de AWS y muestra los resultados en el chat.
-  Future<void> _ejecutarAcciones(List<Map<String, dynamic>> acciones) async {
-    if (!mounted) return;
-    setState(() { _cargando = true; _messages.add(IaMessage.loading()); });
-    _scrollToBottom();
-    try {
-      final resultados = await _executor.ejecutarLista(acciones);
-      setState(() { _messages.removeLast(); _cargando = false; });
-      for (final r in resultados) {
-        setState(() {
-          _messages.add(r.exito ? IaMessage.resultado(r.mensaje) : IaMessage.error(r.mensaje));
-        });
-      }
-    } catch (e) {
-      setState(() {
-        _messages.removeLast();
-        _cargando = false;
-        _messages.add(IaMessage.error('Error al ejecutar: $e'));
-      });
     }
     _scrollToBottom();
   }
+
+
 
   void _scrollToBottom() {
     Future.delayed(const Duration(milliseconds: 150), () {
@@ -274,14 +441,19 @@ class _IaChatScreenState extends State<IaChatScreen> {
         ]),
         leading: const BackButton(),
         actions: [
-          // Selector de modo: Local (on-device) ↔ Ollama (EC2)
+          // Selector de modo: onDevice ↔ Ollama ↔ Parser ↔ Gemini
           GestureDetector(
             onTap: () {
               setState(() {
-                _service.modoActivo = _service.modoActivo == IaMode.local
-                    ? IaMode.ollama
-                    : IaMode.local;
-                _iaOnline = _service.modoActivo == IaMode.local;
+                if (_service.modoActivo == IaMode.onDevice) {
+                  _service.modoActivo = IaMode.ollama;
+                } else if (_service.modoActivo == IaMode.ollama) {
+                  _service.modoActivo = IaMode.local;
+                } else if (_service.modoActivo == IaMode.local) {
+                  _service.modoActivo = IaMode.gemini;
+                } else {
+                  _service.modoActivo = IaMode.onDevice;
+                }
               });
               _checkHealth();
             },
@@ -289,35 +461,57 @@ class _IaChatScreenState extends State<IaChatScreen> {
               margin: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: _service.modoActivo == IaMode.local
+                color: _service.modoActivo == IaMode.onDevice
                     ? const Color(0xFF1A3A2A)
-                    : const Color(0xFF1A1A3A),
+                    : _service.modoActivo == IaMode.local
+                        ? const Color(0xFF1A2A3A)
+                        : const Color(0xFF1A1A3A),
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: _service.modoActivo == IaMode.local
+                  color: _service.modoActivo == IaMode.onDevice
                       ? const Color(0xFF2ECC71).withOpacity(0.5)
-                      : const Color(0xFF6C63FF).withOpacity(0.5),
+                      : _service.modoActivo == IaMode.local
+                          ? const Color(0xFF3498DB).withOpacity(0.5)
+                          : const Color(0xFF6C63FF).withOpacity(0.5),
                 ),
               ),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(
-                  _service.modoActivo == IaMode.local
+                  _service.modoActivo == IaMode.onDevice
                       ? Icons.phone_android_rounded
-                      : Icons.cloud_rounded,
+                      : _service.modoActivo == IaMode.local
+                          ? Icons.code_rounded
+                          : _service.modoActivo == IaMode.gemini
+                              ? Icons.auto_awesome_rounded
+                              : Icons.cloud_rounded,
                   size: 12,
-                  color: _service.modoActivo == IaMode.local
+                  color: _service.modoActivo == IaMode.onDevice
                       ? const Color(0xFF2ECC71)
-                      : const Color(0xFF6C63FF),
+                      : _service.modoActivo == IaMode.local
+                          ? const Color(0xFF3498DB)
+                          : _service.modoActivo == IaMode.gemini
+                              ? const Color(0xFFFFB347)
+                              : const Color(0xFF6C63FF),
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  _service.modoActivo == IaMode.local ? 'Local' : 'Ollama',
+                  _service.modoActivo == IaMode.onDevice
+                      ? (_fallbackActivo ? 'Parser ⚡' : 'On-Device')
+                      : _service.modoActivo == IaMode.local
+                          ? 'Parser'
+                          : _service.modoActivo == IaMode.gemini
+                              ? 'Gemini'
+                              : 'Ollama',
                   style: GoogleFonts.inter(
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
-                    color: _service.modoActivo == IaMode.local
-                        ? const Color(0xFF2ECC71)
-                        : const Color(0xFF6C63FF),
+                    color: _service.modoActivo == IaMode.onDevice
+                        ? (_fallbackActivo ? const Color(0xFFFFB347) : const Color(0xFF2ECC71))
+                        : _service.modoActivo == IaMode.local
+                            ? const Color(0xFF3498DB)
+                            : _service.modoActivo == IaMode.gemini
+                                ? const Color(0xFFFFB347)
+                                : const Color(0xFF6C63FF),
                   ),
                 ),
               ]),
@@ -330,17 +524,250 @@ class _IaChatScreenState extends State<IaChatScreen> {
       ),
       body: Column(
         children: [
-          // El banner offline solo aplica en modo Ollama (EC2)
+          // Banner offline (solo modo Ollama)
           if (_service.modoActivo == IaMode.ollama && !_iaOnline && !_checkingHealth)
             _buildOfflineBanner(),
+          // Banner fallback: on-device falló → usando Parser local
+          if (_fallbackActivo && _service.modoActivo == IaMode.onDevice)
+            _buildFallbackBanner(),
+          // Banner de carga del modelo GGUF (solo modo on-device, si no hay fallback)
+          if (_service.modoActivo == IaMode.onDevice && !_modeloListo && !_fallbackActivo)
+            _buildModeloBanner(),
+          // Barra de progreso de copia
+          if (_modeloCargando)
+            _buildProgresoBar(),
+          // ── Banner pipeline de voz: visible cuando STT o Whisper están activos ──
+          // Muestra el flujo exacto: Voz → Texto → Modelo IA → ERP
+          if (_escuchando || _whisperGrabando || _whisperTranscribiendo)
+            _buildPipelineVoz(),
           Expanded(
             child: _messages.isEmpty ? _buildWelcome() : _buildChat(),
           ),
-          // Ocultar chips cuando el teclado está abierto para evitar overflow
           if (!teclado) _buildEjemplos(),
           _buildInput(),
         ],
       ),
+    );
+  }
+
+  // ──────────────────────────────────────────────────────────
+
+  /// Banner que muestra el pipeline de voz activo:
+  /// Voz → Texto (STT) → Modelo IA → Endpoints ERP
+  ///
+  /// Explicita el flujo que pidió el ingeniero:
+  ///   - El modelo de audio SOLO hace voz → texto.
+  ///   - Ese texto se pasa al modelo existente (ReAct + LLM) que ejecuta los endpoints.
+  Widget _buildPipelineVoz() {
+    final esWhisper = _whisperGrabando || _whisperTranscribiendo;
+    final color = esWhisper ? const Color(0xFFFF6B35) : const Color(0xFFE74C3C);
+    final colorBg = esWhisper ? const Color(0xFF1A0A00) : const Color(0xFF1A0000);
+    final etapa = _whisperTranscribiendo
+        ? 'Transcribiendo con Whisper...'
+        : _whisperGrabando
+            ? 'Grabando audio (Whisper)'
+            : 'Escuchando (STT nativo)';
+    final modeloNombre = _service.modoActivo == IaMode.gemini
+        ? 'Gemini'
+        : _service.modoActivo == IaMode.local
+            ? 'Parser'
+            : _service.modoActivo == IaMode.onDevice
+                ? 'Gemma 2B'
+                : 'Ollama';
+
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: colorBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            // Etapa 1: Voz
+            Icon(esWhisper ? Icons.graphic_eq_rounded : Icons.mic_rounded,
+                color: color, size: 14),
+            const SizedBox(width: 4),
+            Text(etapa,
+                style: GoogleFonts.inter(
+                    fontSize: 10, color: color, fontWeight: FontWeight.w600)),
+            // Flecha →
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Icon(Icons.arrow_forward_rounded,
+                  color: color.withValues(alpha: 0.5), size: 12),
+            ),
+            // Etapa 2: Texto
+            const Icon(Icons.text_fields_rounded,
+                color: Color(0xFF8A8AA0), size: 14),
+            const SizedBox(width: 4),
+            Text('Texto',
+                style: GoogleFonts.inter(
+                    fontSize: 10,
+                    color: const Color(0xFF8A8AA0),
+                    fontWeight: FontWeight.w600)),
+            // Flecha →
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Icon(Icons.arrow_forward_rounded,
+                  color: const Color(0xFF8A8AA0).withValues(alpha: 0.4), size: 12),
+            ),
+            // Etapa 3: Modelo IA
+            const Icon(Icons.psychology_rounded,
+                color: Color(0xFF6C63FF), size: 14),
+            const SizedBox(width: 4),
+            Text(modeloNombre,
+                style: GoogleFonts.inter(
+                    fontSize: 10,
+                    color: const Color(0xFF6C63FF),
+                    fontWeight: FontWeight.w600)),
+            // Flecha →
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Icon(Icons.arrow_forward_rounded,
+                  color: const Color(0xFF6C63FF).withValues(alpha: 0.4), size: 12),
+            ),
+            // Etapa 4: ERP
+            const Icon(Icons.storage_rounded,
+                color: Color(0xFF2ECC71), size: 14),
+            const SizedBox(width: 4),
+            Text('ERP',
+                style: GoogleFonts.inter(
+                    fontSize: 10,
+                    color: const Color(0xFF2ECC71),
+                    fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    ).animate().fadeIn(duration: 200.ms);
+  }
+
+  /// Banner que aparece cuando el modelo GGUF no está cargado aún.
+  Widget _buildModeloBanner() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A1A2E),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF6C63FF).withOpacity(0.5)),
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          const Icon(Icons.memory_rounded, color: Color(0xFF6C63FF), size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _detectando ? 'Buscando modelo...' : 'Modelo Gemma 2B no cargado',
+              style: GoogleFonts.inter(
+                fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        Text(
+          _detectando
+              ? 'Buscando en /storage/emulated/0/Download/...'
+              : 'El archivo gemma-2-2b-it-Q4_K_M.gguf no fue encontrado.\n'
+                'Toca "Detectar" si está en tu carpeta Descargas.',
+          style: GoogleFonts.inter(fontSize: 11, color: const Color(0xFF8A8AA0)),
+        ),
+        const SizedBox(height: 10),
+        if (_detectando)
+          const LinearProgressIndicator(
+            backgroundColor: Color(0xFF2A2A3E),
+            valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF6C63FF)),
+          )
+        else
+          Row(children: [
+            // Botón principal: detectar automáticamente
+            Expanded(
+              flex: 2,
+              child: ElevatedButton.icon(
+                onPressed: _modeloCargando ? null : _cargarModelo,
+                icon: _modeloCargando
+                    ? const SizedBox(width: 14, height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                    : const Icon(Icons.search_rounded, size: 16),
+                label: Text(
+                  _modeloCargando ? 'Buscando...' : 'Detectar modelo',
+                  style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF6C63FF),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            // Botón secundario: seleccionar manualmente
+            Expanded(
+              flex: 1,
+              child: OutlinedButton.icon(
+                onPressed: _modeloCargando ? null : () async {
+                  setState(() { _modeloCargando = true; _progresoCopia = 0.0; });
+                  _service.configurarProgresoCopia(
+                    (p) { if (mounted) setState(() => _progresoCopia = p); },
+                  );
+                  final ok = await _service.seleccionarModelo();
+                  if (mounted) {
+                    setState(() { _modeloCargando = false; _modeloListo = ok; _progresoCopia = 0.0; });
+                    if (ok) _service.warmUp();
+                  }
+                },
+                icon: const Icon(Icons.folder_open_rounded, size: 14),
+                label: Text('Buscar',
+                    style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w600)),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF8A8AA0),
+                  side: BorderSide(color: const Color(0xFF6C63FF).withOpacity(0.4)),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+              ),
+            ),
+          ]),
+      ]),
+    ).animate().fadeIn(duration: 300.ms);
+  }
+
+  /// Barra de progreso de copia del modelo.
+  Widget _buildProgresoBar() {
+    final pct = (_progresoCopia * 100).toInt();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      color: const Color(0xFF12121E),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('Copiando modelo al dispositivo...',
+                style: GoogleFonts.inter(fontSize: 11, color: const Color(0xFF8A8AA0))),
+            Text('$pct%',
+                style: GoogleFonts.inter(
+                    fontSize: 11, fontWeight: FontWeight.w700,
+                    color: const Color(0xFF6C63FF))),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: LinearProgressIndicator(
+            value: _progresoCopia,
+            minHeight: 6,
+            backgroundColor: const Color(0xFF2A2A3E),
+            valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF6C63FF)),
+          ),
+        ),
+      ]),
     );
   }
 
@@ -360,6 +787,52 @@ class _IaChatScreenState extends State<IaChatScreen> {
         )),
       ]),
     );
+  }
+
+  /// Banner que aparece cuando llama_cpp_dart falla (ej: libmtmd.so no encontrada)
+  /// y el sistema cae automáticamente al Parser local como respaldo.
+  Widget _buildFallbackBanner() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF2A1A00),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFFFB347).withOpacity(0.5)),
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Icon(Icons.swap_horiz_rounded, color: Color(0xFFFFB347), size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Fallback activo: usando Parser local',
+              style: GoogleFonts.inter(
+                fontSize: 13, fontWeight: FontWeight.w700, color: const Color(0xFFFFB347)),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 6),
+        Text(
+          _fallbackMensaje.isNotEmpty
+              ? _fallbackMensaje
+              : 'El LLM on-device no pudo iniciar. Se usa el Parser Dart como respaldo.',
+          style: GoogleFonts.inter(fontSize: 11, color: const Color(0xFFBB8833)),
+        ),
+        const SizedBox(height: 8),
+        Row(children: [
+          const Icon(Icons.check_circle_outline_rounded, color: Color(0xFF2ECC71), size: 14),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              'El Parser funciona sin servidor ni modelo — tus comandos ERP siguen activos.',
+              style: GoogleFonts.inter(fontSize: 10, color: const Color(0xFF8A8AA0)),
+            ),
+          ),
+        ]),
+      ]),
+    ).animate().fadeIn(duration: 300.ms);
   }
 
   Widget _buildWelcome() {
@@ -471,6 +944,116 @@ class _IaChatScreenState extends State<IaChatScreen> {
         border: Border(top: BorderSide(color: Colors.white.withOpacity(0.08))),
       ),
       child: Row(children: [
+        // ── Botón Micrófono Nativo (speech_to_text) ──────────────────────────
+        if (_speechDisponible)
+          GestureDetector(
+            onTap: _escucharVoz,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              width: 44, height: 44,
+              margin: const EdgeInsets.only(right: 8),
+              decoration: BoxDecoration(
+                color: _escuchando
+                    ? const Color(0xFFE74C3C)
+                    : const Color(0xFF2A2A3E),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _escuchando
+                      ? const Color(0xFFE74C3C)
+                      : Colors.white.withOpacity(0.1),
+                ),
+                boxShadow: _escuchando ? [
+                  BoxShadow(
+                    color: const Color(0xFFE74C3C).withOpacity(0.5),
+                    blurRadius: 12,
+                    spreadRadius: 2,
+                  ),
+                ] : [],
+              ),
+              child: Icon(
+                _escuchando ? Icons.mic : Icons.mic_none_rounded,
+                color: _escuchando ? Colors.white : const Color(0xFF8A8AA0),
+                size: 20,
+              ),
+            )
+            .animate(target: _escuchando ? 1 : 0)
+            .scaleXY(begin: 1, end: 1.1, duration: 600.ms)
+            .then()
+            .scaleXY(begin: 1.1, end: 1, duration: 600.ms),
+          ),
+        // ── Botón Whisper (HuggingFace) ─────────────────────────────────────
+        GestureDetector(
+          onTap: _whisperTranscribiendo ? null : _escucharWhisper,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            width: 44, height: 44,
+            margin: const EdgeInsets.only(right: 10),
+            decoration: BoxDecoration(
+              color: _whisperGrabando
+                  ? const Color(0xFFFF6B35)       // naranja al grabar con Whisper
+                  : _whisperTranscribiendo
+                      ? const Color(0xFF2A1A0A)   // oscuro mientras transcribe
+                      : const Color(0xFF2A2A3E),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _whisperGrabando
+                    ? const Color(0xFFFF6B35)
+                    : _whisperTranscribiendo
+                        ? const Color(0xFFFFB347).withOpacity(0.6)
+                        : Colors.white.withOpacity(0.1),
+              ),
+              boxShadow: _whisperGrabando ? [
+                BoxShadow(
+                  color: const Color(0xFFFF6B35).withOpacity(0.5),
+                  blurRadius: 12,
+                  spreadRadius: 2,
+                ),
+              ] : [],
+            ),
+            child: _whisperTranscribiendo
+                ? const Center(
+                    child: SizedBox(
+                      width: 16, height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Color(0xFFFFB347),
+                      ),
+                    ),
+                  )
+                : Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(
+                        _whisperGrabando
+                            ? Icons.record_voice_over_rounded
+                            : Icons.graphic_eq_rounded,
+                        color: _whisperGrabando
+                            ? Colors.white
+                            : const Color(0xFFFFB347),
+                        size: 20,
+                      ),
+                      // Indicador de volumen durante grabación
+                      if (_whisperGrabando)
+                        Positioned(
+                          bottom: 4,
+                          child: Container(
+                            width: 20 * _whisperVolumen.clamp(0.1, 1.0),
+                            height: 2,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withOpacity(0.8),
+                              borderRadius: BorderRadius.circular(1),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+          )
+          .animate(target: _whisperGrabando ? 1 : 0)
+          .scaleXY(begin: 1, end: 1.1, duration: 600.ms)
+          .then()
+          .scaleXY(begin: 1.1, end: 1, duration: 600.ms),
+        ),
+        // ── Campo de texto ───────────────────────────────────────────────────
         Expanded(
           child: TextField(
             controller: _ctrl,
@@ -479,13 +1062,30 @@ class _IaChatScreenState extends State<IaChatScreen> {
             textInputAction: TextInputAction.send,
             onSubmitted: (_) => _enviar(),
             decoration: InputDecoration(
-              hintText: 'Escribe un prompt en lenguaje natural...',
-              hintStyle: GoogleFonts.inter(fontSize: 13, color: const Color(0xFF8A8AA0)),
+              hintText: _escuchando
+                  ? '🎤 Escuchando (STT)...'
+                  : _whisperGrabando
+                      ? '🎙 Grabando para Whisper...'
+                      : _whisperTranscribiendo
+                          ? '⏳ Transcribiendo con Whisper...'
+                          : 'Escribe un prompt en lenguaje natural...',
+              hintStyle: GoogleFonts.inter(
+                fontSize: 13,
+                color: _escuchando
+                    ? const Color(0xFFE74C3C)
+                    : _whisperGrabando
+                        ? const Color(0xFFFF6B35)
+                        : _whisperTranscribiendo
+                            ? const Color(0xFFFFB347)
+                            : const Color(0xFF8A8AA0),
+              ),
               contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             ),
           ),
         ),
+
         const SizedBox(width: 10),
+        // ── Botón Enviar ─────────────────────────────────────────────────────
         GestureDetector(
           onTap: _cargando ? null : _enviar,
           child: AnimatedContainer(
@@ -574,6 +1174,36 @@ class _MessageBubble extends StatelessWidget {
           ]),
         ),
       );
+    }
+
+    // Burbuja ámbar de THOUGHT ReAct: muestra qué herramienta eligió el LLM
+    if (message.role == MessageRole.pensando) {
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 6, right: 60),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xFF2A2010),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFF39C12).withOpacity(0.5)),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.psychology_rounded, color: Color(0xFFF39C12), size: 15),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                message.text,
+                style: GoogleFonts.jetBrainsMono(
+                  fontSize: 11,
+                  color: const Color(0xFFF39C12),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ]),
+        ),
+      ).animate().fadeIn(duration: 200.ms);
     }
 
     // Burbuja verde de resultado de ejecución exitosa

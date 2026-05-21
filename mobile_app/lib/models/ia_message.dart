@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum MessageRole { user, assistant, error, resultado }
+enum MessageRole { user, assistant, error, resultado, pensando }
 
 class IaMessage {
   final String id;
@@ -80,6 +80,13 @@ class IaMessage {
   factory IaMessage.resultado(String mensaje) => IaMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: MessageRole.resultado,
+        text: mensaje,
+      );
+
+  /// Paso intermedio del bucle ReAct: muestra qué herramienta eligió el LLM.
+  factory IaMessage.pensando(String mensaje) => IaMessage(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        role: MessageRole.pensando,
         text: mensaje,
       );
 

@@ -90,6 +90,9 @@ class _InventarioScreenState extends State<InventarioScreen>
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
             ElevatedButton(
               onPressed: () async {
+                // Capturamos el messenger ANTES del await para evitar
+                // usar BuildContext a través de un gap asíncrono
+                final messenger = ScaffoldMessenger.of(context);
                 try {
                   final res = await http.post(
                     Uri.parse(ApiConfig.inventarioMovimiento),
@@ -100,16 +103,16 @@ class _InventarioScreenState extends State<InventarioScreen>
                       'cantidad': int.tryParse(cantidadCtrl.text.trim()) ?? 0,
                     }),
                   );
-                  Navigator.pop(ctx);
+                  if (ctx.mounted) Navigator.pop(ctx);
                   if (res.statusCode == 201 || res.statusCode == 200) {
                     _cargar();
-                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('✅ Movimiento registrado')));
+                    messenger.showSnackBar(const SnackBar(content: Text('✅ Movimiento registrado')));
                   } else {
-                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('❌ Error: ${res.statusCode}')));
+                    messenger.showSnackBar(SnackBar(content: Text('❌ Error: ${res.statusCode}')));
                   }
                 } catch (e) {
-                  Navigator.pop(ctx);
-                  if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('❌ $e')));
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  messenger.showSnackBar(SnackBar(content: Text('❌ $e')));
                 }
               },
               child: const Text('Registrar'),
