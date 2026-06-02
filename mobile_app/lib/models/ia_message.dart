@@ -8,6 +8,9 @@ class IaMessage {
   final String text;
   final Map<String, dynamic>? parsedJson;
   final List<Map<String, dynamic>>? parsedJsonList; // multi-intent
+  final Map<String, dynamic>? actionJson;   // pensando: {tool, action, payload}
+  final Map<String, dynamic>? sourceAction; // resultado: acción que lo originó
+  final bool isVoice;   // true si el mensaje de usuario vino por micrófono
   final DateTime timestamp;
   final bool isLoading;
 
@@ -17,14 +20,18 @@ class IaMessage {
     required this.text,
     this.parsedJson,
     this.parsedJsonList,
+    this.actionJson,
+    this.sourceAction,
+    this.isVoice = false,
     DateTime? timestamp,
     this.isLoading = false,
   }) : timestamp = timestamp ?? DateTime.now();
 
-  factory IaMessage.user(String text) => IaMessage(
+  factory IaMessage.user(String text, {bool isVoice = false}) => IaMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: MessageRole.user,
         text: text,
+        isVoice: isVoice,
       );
 
   factory IaMessage.loading() => IaMessage(
@@ -41,7 +48,6 @@ class IaMessage {
     try {
       final decoded = jsonDecode(jsonText);
       if (decoded is List) {
-        // Filtrar elementos con tool vacío o inválido
         final lista = decoded
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
@@ -77,17 +83,57 @@ class IaMessage {
         text: message,
       );
 
-  factory IaMessage.resultado(String mensaje) => IaMessage(
+  factory IaMessage.resultado(String mensaje, {Map<String, dynamic>? sourceAction}) => IaMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: MessageRole.resultado,
         text: mensaje,
+        sourceAction: sourceAction,
       );
 
-  /// Paso intermedio del bucle ReAct: muestra qué herramienta eligió el LLM.
-  factory IaMessage.pensando(String mensaje) => IaMessage(
+  factory IaMessage.pensando(String mensaje, {Map<String, dynamic>? actionJson}) => IaMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: MessageRole.pensando,
         text: mensaje,
+        actionJson: actionJson,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'role': role.name,
+        'text': text,
+        if (parsedJson != null)     'parsedJson': parsedJson,
+        if (parsedJsonList != null) 'parsedJsonList': parsedJsonList,
+        if (actionJson != null)     'actionJson': actionJson,
+        if (sourceAction != null)   'sourceAction': sourceAction,
+        'isVoice': isVoice,
+        'timestamp': timestamp.toIso8601String(),
+      };
+
+  factory IaMessage.fromJson(Map<String, dynamic> json) => IaMessage(
+        id: json['id'] ?? DateTime.now().millisecondsSinceEpoch.toString(),
+        role: MessageRole.values.firstWhere(
+          (r) => r.name == json['role'],
+          orElse: () => MessageRole.assistant,
+        ),
+        text: json['text'] ?? '',
+        parsedJson: json['parsedJson'] != null
+            ? Map<String, dynamic>.from(json['parsedJson'] as Map)
+            : null,
+        parsedJsonList: json['parsedJsonList'] != null
+            ? (json['parsedJsonList'] as List)
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .toList()
+            : null,
+        actionJson: json['actionJson'] != null
+            ? Map<String, dynamic>.from(json['actionJson'] as Map)
+            : null,
+        sourceAction: json['sourceAction'] != null
+            ? Map<String, dynamic>.from(json['sourceAction'] as Map)
+            : null,
+        isVoice: json['isVoice'] as bool? ?? false,
+        timestamp: json['timestamp'] != null
+            ? DateTime.tryParse(json['timestamp'] as String) ?? DateTime.now()
+            : DateTime.now(),
       );
 
   bool get hasStructuredData => parsedJson != null || parsedJsonList != null;

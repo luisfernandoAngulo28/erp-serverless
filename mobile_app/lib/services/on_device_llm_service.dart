@@ -9,8 +9,9 @@ import 'package:llama_cpp_dart/llama_cpp_dart.dart';
 /// Servicio de inferencia LLM 100% on-device usando llama_cpp_dart 0.2.2.
 /// Corre el modelo GGUF directamente en el teléfono — sin servidor externo.
 ///
-/// MODELO: gemma-2-2b-it-Q4_K_M.gguf (1.71 GB)
-///   Ubicación detectada: /storage/emulated/0/Download/gemma-2-2b-it-Q4_K_M.gguf
+/// MODELO: Qwen2.5-3B-Instruct-Q4_K_M.gguf (~1.9 GB)
+///   Soporta tool calling nativo · formato ChatML
+///   Ubicación detectada: /storage/emulated/0/Download/
 ///
 /// FLUJO (en orden de preferencia):
 ///   1. Directorio privado de la app (copia previa).
@@ -18,151 +19,148 @@ import 'package:llama_cpp_dart/llama_cpp_dart.dart';
 ///   3. AUTO-DETECCIÓN en /storage/emulated/0/Download/ (sin copiar).
 ///   4. file_picker → el usuario elige el .gguf → se copia al dir privado.
 class OnDeviceLlmService {
+  // Nombre principal + alternativas (Gemma primero — mayor compatibilidad con llama_cpp_dart 0.2.2)
   static const String _modelFileName = 'gemma-2-2b-it-Q4_K_M.gguf';
+  static const List<String> _modelAltNames = [
+    // Gemma 2 (preferido — compatible con llama_cpp_dart 0.2.2)
+    'gemma-2-2b-it-Q4_K_M.gguf',
+    'gemma-2-2b-it-q4_k_m.gguf',
+    'gemma-2-2b-it-Q4_0.gguf',
+    'gemma-2-2b-it-q4_0.gguf',
+    'gemma-2b-it-Q4_K_M.gguf',
+    'gemma-2b-it-q4_k_m.gguf',
+    // Qwen2.5 1.5B (fallback)
+    'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+    'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    // Qwen2.5 3B (fallback)
+    'Qwen2.5-3B-Instruct-Q4_K_M.gguf',
+    'qwen2.5-3b-instruct-q4_k_m.gguf',
+  ];
+
   static const String _prefKeyModelPath = 'on_device_model_path';
 
-  /// Rutas candidatas a explorar automáticamente (sin intervención del usuario).
-  static const List<String> _rutasDescargas = [
-    '/storage/emulated/0/Download/$_modelFileName',
-    '/sdcard/Download/$_modelFileName',
-    '/storage/emulated/0/Downloads/$_modelFileName',
-    '/sdcard/Downloads/$_modelFileName',
+  static const List<String> _searchDirs = [
+    '/storage/emulated/0/Download',
+    '/sdcard/Download',
+    '/storage/emulated/0/Downloads',
+    '/sdcard/Downloads',
   ];
 
   LlamaParent? _llamaParent;
   bool _listo = false;
   String? _modelPathActual;
 
-  // ── Callbacks de progreso (para mostrar en la UI) ────────────────────────
-  /// Se llama con el progreso de copia [0.0 - 1.0] mientras se copia el modelo.
   void Function(double progreso)? onCopyProgress;
-
-  /// Se llama cuando el modelo termina de copiarse / cargarse.
   void Function()? onModelReady;
 
   // ── Ruta privada de la app ───────────────────────────────────────────────
 
-  /// Retorna la ruta donde se guarda el modelo dentro del directorio privado.
   static Future<String> _privateModelPath() async {
     final dir = await getApplicationDocumentsDirectory();
     return '${dir.path}/$_modelFileName';
   }
 
-  // ── Resolución de ruta en los tres niveles ───────────────────────────────
+  // ── Resolución de ruta ───────────────────────────────────────────────────
 
-  /// Busca el modelo en este orden:
-  ///   1. Directorio privado de la app.
-  ///   2. Ruta guardada en SharedPreferences.
-  ///   3. Rutas conocidas de la carpeta Descargas.
-  /// Devuelve la ruta si existe, o null si no se encontró en ningún lugar.
   static Future<String?> _resolverRutaModelo() async {
-    // 1. Directorio privado
+    // 1. Directorio privado (copia anterior)
     final privatePath = await _privateModelPath();
     if (await File(privatePath).exists()) return privatePath;
 
-    // 2. Ruta guardada de sesión anterior
+    // 2. Ruta guardada en sesión anterior
     final prefs = await SharedPreferences.getInstance();
     final savedPath = prefs.getString(_prefKeyModelPath);
     if (savedPath != null && savedPath.isNotEmpty) {
       if (await File(savedPath).exists()) return savedPath;
     }
 
-    // 3. Auto-detección en carpetas de Descargas conocidas
-    for (final ruta in _rutasDescargas) {
-      if (await File(ruta).exists()) return ruta;
+    // 3. Auto-detección en Descargas (busca todos los nombres alternativos)
+    for (final dir in _searchDirs) {
+      for (final name in _modelAltNames) {
+        final path = '$dir/$name';
+        if (await File(path).exists()) return path;
+      }
     }
 
-    return null; // No encontrado
+    return null;
   }
 
-  // ── Estado del modelo ────────────────────────────────────────────────────
+  // ── Estado ───────────────────────────────────────────────────────────────
 
-  /// true si el modelo es accesible en CUALQUIERA de las ubicaciones conocidas.
   static Future<bool> modeloDisponible() async {
     final ruta = await _resolverRutaModelo();
     return ruta != null;
   }
 
-  /// Retorna la ruta actual del modelo (null si no está cargado)
   String? get modelPath => _modelPathActual;
-
   bool get estaListo => _listo;
 
-  // ── Permisos de almacenamiento ───────────────────────────────────────────
+  // ── Permisos ─────────────────────────────────────────────────────────────
 
-  /// Solicita los permisos necesarios para acceder a la carpeta Descargas.
-  /// Retorna true si el acceso está garantizado (permiso concedido o ya disponible).
+  /// En Android 11+ (MIUI/Xiaomi), MANAGE_EXTERNAL_STORAGE es un permiso
+  /// especial que solo se concede desde Ajustes → Apps → Acceso especial →
+  /// "Acceder a todos los archivos". No aparece en la pantalla normal de permisos.
   static Future<bool> solicitarPermisosAlmacenamiento() async {
-    // Android 11+ (API 30+): MANAGE_EXTERNAL_STORAGE
     if (await Permission.manageExternalStorage.isGranted) return true;
 
+    // Intenta abrir la pantalla de ajuste especial (Android 11+)
     final status = await Permission.manageExternalStorage.request();
     if (status.isGranted) return true;
 
-    // Android ≤12: READ_EXTERNAL_STORAGE como fallback
+    // Si el sistema no abrió la pantalla especial, forzar apertura de ajustes
+    if (status.isPermanentlyDenied || status.isDenied) {
+      await openAppSettings();
+      // Espera breve para que el usuario pueda activarlo y vuelva a la app
+      await Future.delayed(const Duration(seconds: 3));
+      if (await Permission.manageExternalStorage.isGranted) return true;
+    }
+
+    // Fallback: permiso básico de almacenamiento (Android ≤10)
     if (await Permission.storage.isGranted) return true;
     final storStatus = await Permission.storage.request();
     return storStatus.isGranted;
   }
 
-  /// Intenta detectar automáticamente el modelo en Descargas, solicitando
-  /// permisos si es necesario.
-  /// Retorna true si el modelo quedó accesible después del proceso.
   static Future<bool> autoDetectarConPermisos() async {
-    // Primero intentar sin pedir permisos (funciona si ya están concedidos
-    // o si el archivo está en el directorio privado)
     final sinPermiso = await _resolverRutaModelo();
     if (sinPermiso != null) return true;
-
-    // Solicitar permisos y reintentar
     final concedido = await solicitarPermisosAlmacenamiento();
     if (!concedido) return false;
-
     final conPermiso = await _resolverRutaModelo();
     return conPermiso != null;
   }
 
-  // ── Selección y copia del modelo ─────────────────────────────────────────
+  // ── Selección manual con file picker ─────────────────────────────────────
 
-  /// Abre el selector de archivos para que el usuario elija el .gguf.
-  /// Primero intenta usar el archivo directamente (sin copiar).
-  /// Si la ruta no es accesible por llama_cpp, lo copia al directorio privado.
-  /// Retorna true si se completó exitosamente.
   Future<bool> seleccionarYCopiarModelo() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['gguf'],
-      dialogTitle: 'Seleccionar modelo Gemma (.gguf)',
-      withData: false, // solo path, no cargar en RAM
+      dialogTitle: 'Seleccionar modelo Qwen2.5 (.gguf)',
+      withData: false,
     );
 
     if (result == null || result.files.isEmpty) return false;
-
     final sourcePath = result.files.single.path;
     if (sourcePath == null) return false;
 
-    // Intentar usar directamente sin copiar
     final sourceFile = File(sourcePath);
     if (await sourceFile.exists()) {
-      // Guardar path directo en preferencias
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefKeyModelPath, sourcePath);
       _modelPathActual = sourcePath;
       return true;
     }
 
-    // Si no es accesible directamente, copiar al directorio privado
     return await _copiarModelo(sourcePath);
   }
 
-  /// Copia el archivo desde [sourcePath] al directorio privado de la app.
   Future<bool> _copiarModelo(String sourcePath) async {
     try {
       final source = File(sourcePath);
       final destPath = await _privateModelPath();
       final dest = File(destPath);
 
-      // Si ya existe y tiene el mismo tamaño, no copiar de nuevo
       if (await dest.exists()) {
         final srcSize = await source.length();
         final dstSize = await dest.length();
@@ -174,24 +172,19 @@ class OnDeviceLlmService {
 
       final totalBytes = await source.length();
       var copiedBytes = 0;
-
       final input = source.openRead();
       final output = dest.openWrite();
 
       await for (final chunk in input) {
         output.add(chunk);
         copiedBytes += chunk.length;
-        final progress = copiedBytes / totalBytes;
-        onCopyProgress?.call(progress);
+        onCopyProgress?.call(copiedBytes / totalBytes);
       }
-
       await output.flush();
       await output.close();
 
-      // Guardar path en preferencias para sesiones futuras
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefKeyModelPath, destPath);
-
       _modelPathActual = destPath;
       return true;
     } catch (e) {
@@ -199,10 +192,28 @@ class OnDeviceLlmService {
     }
   }
 
-  // ── Inicialización del modelo ─────────────────────────────────────────────
+  // ── Inicialización ────────────────────────────────────────────────────────
 
-  /// Inicializa el modelo GGUF con llama_cpp_dart (LlamaParent + GemmaFormat).
-  /// Busca en las 3 ubicaciones conocidas. Si no lo encuentra, lanza excepción.
+  static PromptFormat _formatoParaModelo(String path) {
+    if (path.toLowerCase().contains('gemma')) return GemmaFormat();
+    return ChatMLFormat(); // ChatML para Qwen2.5 y otros
+  }
+
+  Future<LlamaParent> _crearLlama(String path) {
+    final mp = ModelParams()..nGpuLayers = 0;
+    final loadCommand = LlamaLoad(
+      path: path,
+      modelParams: mp,
+      contextParams: ContextParams()..nCtx = 2048,
+      samplingParams: SamplerParams()..temp = 0.1,
+      verbose: true,
+    );
+    return Future.value(LlamaParent(loadCommand, _formatoParaModelo(path)));
+  }
+
+  /// Inicializa Qwen2.5 con ChatMLFormat (tool calling nativo).
+  /// Estrategia: intenta cargar directo desde Downloads; si falla (MIUI lo
+  /// bloquea) copia al directorio privado y vuelve a intentar.
   Future<void> inicializar() async {
     if (_listo && _llamaParent != null) return;
 
@@ -211,56 +222,73 @@ class OnDeviceLlmService {
     if (ruta == null) {
       throw Exception(
         'Modelo no encontrado.\n'
-        'Descargá gemma-2-2b-it-Q4_K_M.gguf en tu carpeta Descargas\n'
+        'Descarga qwen2.5-1.5b-instruct-q4_k_m.gguf en tu carpeta Descargas\n'
         'y toca "Detectar modelo" en la pantalla de IA.\n'
-        'O usa "Seleccionar archivo" para buscarlo manualmente.',
+        'O usa "Seleccionar archivo" para buscarlo manualmente.\n'
+        'Descarga: huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF',
       );
     }
 
     _modelPathActual = ruta;
+    final privatePath = await _privateModelPath();
 
-    // Configurar parámetros — API exacta de llama_cpp_dart 0.2.2
-    final loadCommand = LlamaLoad(
-      path: _modelPathActual!,
-      modelParams: ModelParams(),
-      contextParams: ContextParams()..nCtx = 2048,
-      samplingParams: SamplerParams()..temp = 0.1,
-    );
+    // Intento 1: cargar directo desde la ruta resuelta (evita doble copia).
+    try {
+      _llamaParent = await _crearLlama(_modelPathActual!);
+      await _llamaParent!.init();
+      _listo = true;
+      onModelReady?.call();
+      return;
+    } catch (_) {
+      await _llamaParent?.dispose();
+      _llamaParent = null;
+    }
 
-    // GemmaFormat aplica el chat template <start_of_turn>user\n...<end_of_turn>
-    _llamaParent = LlamaParent(loadCommand, GemmaFormat());
+    // Intento 2: MIUI puede bloquear Downloads → copiar al dir privado.
+    // Si ya existe una copia corrupta, la eliminamos primero.
+    final privateFile = File(privatePath);
+    if (await privateFile.exists()) {
+      final srcSize = await File(ruta).length();
+      final dstSize = await privateFile.length();
+      if (srcSize != dstSize) await privateFile.delete();
+    }
+
+    if (_modelPathActual != privatePath) {
+      final copiado = await _copiarModelo(ruta);
+      if (!copiado) {
+        throw Exception(
+          'No se pudo copiar el modelo al directorio privado.\n'
+          'Verifica que tengas al menos ${(await File(ruta).length() ~/ (1024 * 1024 * 1024) + 1)} GB de espacio libre.',
+        );
+      }
+    }
+
+    _llamaParent = await _crearLlama(_modelPathActual!);
     await _llamaParent!.init();
 
     _listo = true;
     onModelReady?.call();
   }
-
+//guarda las respuestas que le pasa el modelo en un buffer y las devuelve al completar la respuesta o al hacer timeout.
   // ── Inferencia ────────────────────────────────────────────────────────────
 
-  /// Genera texto a partir de un prompt. Usa el stream de LlamaParent para
-  /// recibir tokens y waitForCompletion para saber cuándo terminó.
   Future<String> generar(String prompt) async {
     if (!_listo || _llamaParent == null) await inicializar();
 
     final buffer = StringBuffer();
     final completer = Completer<String>();
 
-    // Escuchar el stream de tokens ANTES de enviar el prompt
     late StreamSubscription<String> sub;
     sub = _llamaParent!.stream.listen(
-      (token) {
-        buffer.write(token);
-      },
+      (token) => buffer.write(token),
       onError: (e) {
         sub.cancel();
         if (!completer.isCompleted) completer.completeError(e);
       },
     );
 
-    // Enviar prompt y obtener el promptId
     final promptId = await _llamaParent!.sendPrompt(prompt);
 
-    // Esperar a que la generación termine para este promptId
     _llamaParent!.completions.listen((event) {
       if (event.promptId == promptId && !completer.isCompleted) {
         sub.cancel();
@@ -268,7 +296,6 @@ class OnDeviceLlmService {
       }
     });
 
-    // Timeout de 120 segundos (el modelo corre en CPU del teléfono)
     return completer.future.timeout(
       const Duration(seconds: 120),
       onTimeout: () {
@@ -278,9 +305,8 @@ class OnDeviceLlmService {
     );
   }
 
-  // ── Liberación de recursos ────────────────────────────────────────────────
+  // ── Liberación ────────────────────────────────────────────────────────────
 
-  /// Libera el modelo de la memoria RAM del teléfono.
   Future<void> dispose() async {
     await _llamaParent?.dispose();
     _llamaParent = null;

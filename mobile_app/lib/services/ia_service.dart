@@ -34,42 +34,43 @@ class IaService {
   void Function(String mensaje)? onFallbackToParser;
 
   // ── System Prompt ReAct / Tool Binding ──────────────────────────────────────
-  /// El LLM lee esta especificación de herramientas y decide autónomamente.
-  /// Patrón ReAct: Thought → Action → Observation → repite.
+  /// El LLM lee la especificación OpenAPI 3.0 y decide autónomamente qué
+  /// endpoint invocar. Patrón ReAct: Thought → Action → Observation → repite.
+  ///
+  /// Spec de referencia: openapi.yaml (OpenAPI 3.0.3)
+  /// Base URL: https://wc4m2zupe2.execute-api.us-east-2.amazonaws.com/dev
+  // System prompt OpenAPI 3.0 — optimizado para Gemma 2B (conciso y directo).
+  // El LLM lee los endpoints y decide autónomamente qué herramienta invocar.
+  // Spec completa: openapi.yaml (OpenAPI 3.0.3)
   static const String _systemPromptReAct = '''
-Eres un agente ERP con acceso a herramientas (Tool Binding). Tu trabajo es leer
-la instrucción del usuario y ejecutar las acciones necesarias UNA POR UNA.
+Eres un agente ERP. Lees la especificación OpenAPI y eliges UN tool action por turno.
+Responde SOLO con JSON. Sin texto adicional.
 
-RESPONDE SOLO con un objeto JSON por turno. Cero texto adicional.
+OPENAPI 3.0 ENDPOINTS:
+POST /clientes {nombre:str,apellido:str} → {"tool":"cliente","action":"crear","payload":{"nombre":"?","apellido":"?"}}
+GET  /clientes                           → {"tool":"cliente","action":"listar","payload":{}}
+POST /productos {nombre:str,precio:num}  → {"tool":"producto","action":"crear","payload":{"nombre":"?","precio":0,"stock":0}}
+GET  /productos                          → {"tool":"producto","action":"listar","payload":{}}
+PATCH /productos/{id} {precio:num}       → {"tool":"producto","action":"actualizar_precio","payload":{"producto":"?","precio":0}}
+POST /inventario/movimiento {producto,cantidad} → {"tool":"inventario","action":"actualizar_stock","payload":{"producto":"?","cantidad":0}}
+GET  /inventario/{id}                    → {"tool":"inventario","action":"consultar_stock","payload":{"producto":"?"}}
+POST /compras {producto,proveedor,cantidad,precio} → {"tool":"compra","action":"registrar","payload":{"producto":"?","proveedor":"?","cantidad":0,"precio":0}}
+GET  /compras                            → {"tool":"compra","action":"listar","payload":{}}
+POST /ventas {producto,cantidad,clienteId} → {"tool":"venta","action":"registrar","payload":{"producto":"?","cantidad":0,"clienteId":"ID_REAL"}}
+GET  /ventas                             → {"tool":"venta","action":"listar","payload":{}}
+FIN  todas las acciones completadas      → {"tool":"finalizado","action":"ninguna","payload":{}}
+N/A  no es instruccion ERP              → {"tool":"desconocido","action":"ninguna","payload":{"mensaje":"?"}}
 
-HERRAMIENTAS DISPONIBLES (OpenAPI):
-{"tool":"cliente","action":"crear","payload":{"nombre":"X","apellido":"Y"}}
-{"tool":"cliente","action":"listar","payload":{}}
-{"tool":"cliente","action":"eliminar","payload":{"id":"X"}}
-{"tool":"producto","action":"crear","payload":{"nombre":"X","precio":N,"stock":N}}
-{"tool":"producto","action":"listar","payload":{}}
-{"tool":"producto","action":"actualizar_precio","payload":{"producto":"X","precio":N}}
-{"tool":"inventario","action":"actualizar_stock","payload":{"producto":"X","cantidad":N}}
-{"tool":"inventario","action":"consultar_stock","payload":{"producto":"X"}}
-{"tool":"compra","action":"registrar","payload":{"producto":"X","cantidad":N,"precio":N,"proveedor":"Y"}}
-{"tool":"compra","action":"listar","payload":{}}
-{"tool":"venta","action":"registrar","payload":{"producto":"X","cantidad":N,"clienteId":"ID_REAL"}}
-{"tool":"venta","action":"listar","payload":{}}
-{"tool":"finalizado","action":"ninguna","payload":{}} ← cuando completaste TODAS las acciones
-{"tool":"desconocido","action":"ninguna","payload":{"mensaje":"..."}} ← si no es instrucción ERP
+REGLAS: (1) Un JSON por respuesta. (2) clienteId = id de Observation anterior. (3) finalizado cuando termines todo.
 
-REGLAS CRITICAS:
-1. Emite UNA sola acción JSON por respuesta.
-2. Usa el campo "clienteId" con el ID REAL retornado si ya creaste un cliente.
-3. Emite {"tool":"finalizado"} solo cuando hayas completado todo el prompt.
-
-EJEMPLO MULTI-PASO:
-Usuario: "Registra cliente Ana Lima y créale una venta de arroz 5 unidades"
-Turno 1 → {"tool":"cliente","action":"crear","payload":{"nombre":"Ana","apellido":"Lima"}}
-[RESULTADO: {"id":"uuid-123","nombre":"Ana","apellido":"Lima"}]
-Turno 2 → {"tool":"venta","action":"registrar","payload":{"producto":"arroz","cantidad":5,"clienteId":"uuid-123"}}
-[RESULTADO: venta registrada]
-Turno 3 → {"tool":"finalizado","action":"ninguna","payload":{}}
+EJEMPLO:
+User: Registra cliente Ana Lima y venta de arroz 5 unidades
+{"tool":"cliente","action":"crear","payload":{"nombre":"Ana","apellido":"Lima"}}
+Observation: id=uuid-99
+{"tool":"venta","action":"registrar","payload":{"producto":"arroz","cantidad":5,"clienteId":"uuid-99"}}
+Observation: venta ok
+{"tool":"finalizado","action":"ninguna","payload":{}}
+---
 ''';
 
   // ── Prompt para Ollama (modo remoto) ─────────────────────────────────────────
@@ -159,7 +160,7 @@ Instrucción del usuario: ''';
   Future<List<ToolActionResult>> ejecutarReAct(
     String userPrompt, {
     required ToolActionExecutor executor,
-    void Function(String stepMsg, bool esDecisionLlm)? onStep,
+    void Function(String stepMsg, bool esDecisionLlm, Map<String, dynamic>? actionData)? onStep,
   }) async {
     // ── FALLBACK: Si on-device falló, usar Parser local directamente ────────
     if (modoActivo == IaMode.onDevice && onDeviceFailed) {
@@ -183,8 +184,6 @@ Instrucción del usuario: ''';
       try {
         respuestaLlm = await _llamarLlm(historial.toString());
       } catch (e) {
-        final errorStr = e.toString().toLowerCase();
-        
         // Si el LLM on-device falla en runtime, fallback al Parser local
         if (modoActivo == IaMode.onDevice) {
           onDeviceFailed = true;
@@ -234,9 +233,16 @@ Instrucción del usuario: ''';
         break;
       }
 
-      // Notificar: el LLM acaba de elegir esta herramienta
-      final decisionLabel = '🔧 LLM eligió → ${action['tool']} · ${action['action']}';
-      onStep?.call(decisionLabel, true);
+      // Notificar: el LLM acaba de elegir esta herramienta + mostrar payload JSON
+      final payload = action['payload'] as Map<String, dynamic>? ?? {};
+      final payloadResumen = payload.entries
+          .where((e) => e.value != null && e.value.toString().isNotEmpty)
+          .map((e) => '${e.key}: ${e.value}')
+          .join(' · ');
+      final decisionLabel = payloadResumen.isEmpty
+          ? '🔧 LLM → ${action['tool']} · ${action['action']}'
+          : '🔧 LLM → ${action['tool']} · ${action['action']}\n$payloadResumen';
+      onStep?.call(decisionLabel, true, action);
 
       // Agrega el Thought al historial
       historial
@@ -245,20 +251,21 @@ Instrucción del usuario: ''';
 
       // ── ACTION: Ejecutar la herramienta en el ERP (HTTP real) ────────────────
       final resultado = await executor.ejecutar(action);
-      resultados.add(resultado);
+      resultados.add(resultado.withSource(action));
 
       // Notificar: resultado de la ejecución
-      onStep?.call(resultado.mensaje, false);
+      onStep?.call(resultado.mensaje, false, null);
 
       // ── OBSERVATION: Inyectar resultado en el historial ────────────────────────────
       historial.writeln('Observation: ${resultado.mensaje}');
-      if (resultado.data != null) {
-        historial.writeln('Datos: ${jsonEncode(resultado.data)}');
+      // Solo inyectar el id del objeto creado — evita overflow de contexto en listas
+      final id = resultado.data?['id']?.toString();
+      if (id != null && id.isNotEmpty) {
+        historial.writeln('id=$id');
       }
       historial
         ..writeln()
-        ..writeln(
-            'Siguiente acción JSON (o {"tool":"finalizado"} si completaste todo):');
+        ..writeln('Siguiente JSON (o {"tool":"finalizado"} si ya completaste todo):');
 
       // Si la ejecución falló, detener el bucle
       if (!resultado.exito) break;
@@ -274,7 +281,7 @@ Instrucción del usuario: ''';
   Future<List<ToolActionResult>> _ejecutarConParserLocal(
     String userPrompt, {
     required ToolActionExecutor executor,
-    void Function(String stepMsg, bool esDecisionLlm)? onStep,
+    void Function(String stepMsg, bool esDecisionLlm, Map<String, dynamic>? actionData)? onStep,
   }) async {
     final acciones = _nlp.parsear(userPrompt);
     final resultados = <ToolActionResult>[];
@@ -290,12 +297,19 @@ Instrucción del usuario: ''';
     for (final accion in acciones) {
       final tool = accion['tool'] ?? '';
       final action = accion['action'] ?? '';
-      final label = '🔧 Parser eligió → $tool · $action';
-      onStep?.call(label, true);
+      final payload = accion['payload'] as Map<String, dynamic>? ?? {};
+      final payloadResumen = payload.entries
+          .where((e) => e.value != null && e.value.toString().isNotEmpty)
+          .map((e) => '${e.key}: ${e.value}')
+          .join(' · ');
+      final label = payloadResumen.isEmpty
+          ? '🔧 Parser → $tool · $action'
+          : '🔧 Parser → $tool · $action\n$payloadResumen';
+      onStep?.call(label, true, accion);
 
       final resultado = await executor.ejecutar(accion);
-      resultados.add(resultado);
-      onStep?.call(resultado.mensaje, false);
+      resultados.add(resultado.withSource(accion));
+      onStep?.call(resultado.mensaje, false, null);
 
       if (!resultado.exito) break;
     }
@@ -422,7 +436,7 @@ Instrucción del usuario: ''';
   Future<IaMessage> _inferirOllama(String prompt) async {
     final fullPrompt = '$_systemPrompt$prompt\n\nJSON:';
     // gemma-erp = modelo local GGUF importado | gemma:2b = EC2
-    final modelName = ApiConfig.useLocalIA ? 'gemma-erp' : 'gemma:2b';
+    const modelName = 'gemma-erp'; // gemma-erp = GGUF local, gemma:2b = EC2
 
     final res = await http
         .post(

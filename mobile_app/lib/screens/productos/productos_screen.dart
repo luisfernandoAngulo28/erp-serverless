@@ -3,6 +3,8 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import '../../models/producto.dart';
 import '../../services/productos_service.dart';
+import '../../widgets/app_snackbar.dart';
+import '../../widgets/skeleton_card.dart';
 import 'producto_form_screen.dart';
 
 class ProductosScreen extends StatefulWidget {
@@ -61,17 +63,9 @@ class _ProductosScreenState extends State<ProductosScreen> {
     try {
       await _service.eliminar(p.id);
       _cargar();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('✅ Producto eliminado')),
-        );
-      }
+      if (mounted) AppSnackbar.exito(context, 'Producto "${p.nombre}" eliminado');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('❌ $e')),
-        );
-      }
+      if (mounted) AppSnackbar.error(context, e.toString());
     }
   }
 
@@ -104,15 +98,40 @@ class _ProductosScreenState extends State<ProductosScreen> {
       ),
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: TextField(
-              onChanged: (v) => setState(() => _search = v),
-              decoration: const InputDecoration(
-                hintText: 'Buscar producto...',
-                prefixIcon: Icon(Icons.search_rounded, color: Color(0xFF8A8AA0)),
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: Row(children: [
+              Expanded(
+                child: TextField(
+                  onChanged: (v) => setState(() => _search = v),
+                  decoration: InputDecoration(
+                    hintText: 'Buscar producto...',
+                    prefixIcon: const Icon(Icons.search_rounded, color: Color(0xFF8A8AA0), size: 20),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    filled: true,
+                    fillColor: const Color(0xFF1E1E2E),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none),
+                  ),
+                ),
               ),
-            ),
+              if (!_loading && _error == null) ...[
+                const SizedBox(width: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF3498DB).withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFF3498DB).withValues(alpha: 0.3)),
+                  ),
+                  child: Text('${_filtrados.length}',
+                      style: GoogleFonts.inter(
+                          fontSize: 14, fontWeight: FontWeight.w700,
+                          color: const Color(0xFF3498DB))),
+                ),
+              ],
+            ]),
           ),
           Expanded(child: _buildBody()),
         ],
@@ -121,7 +140,7 @@ class _ProductosScreenState extends State<ProductosScreen> {
   }
 
   Widget _buildBody() {
-    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_loading) return const SkeletonList(count: 5, tileHeight: 100);
     if (_error != null) return _buildError();
     if (_filtrados.isEmpty) return _buildEmpty();
     return RefreshIndicator(
@@ -200,7 +219,7 @@ class _ProductoCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: const Color(0xFF1E1E2E),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        border: Border.all(color: stockColor.withValues(alpha: 0.25), width: 1.5),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -211,7 +230,7 @@ class _ProductoCard extends StatelessWidget {
                 width: 42,
                 height: 42,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF3498DB).withOpacity(0.15),
+                  color: const Color(0xFF3498DB).withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: const Icon(Icons.inventory_2_rounded, color: Color(0xFF3498DB), size: 20),
@@ -242,7 +261,15 @@ class _ProductoCard extends StatelessWidget {
             children: [
               _stat('Bs ${producto.precio.toStringAsFixed(2)}', 'Precio', const Color(0xFF6C63FF)),
               const SizedBox(width: 12),
-              _stat('${producto.stock}', 'Stock', stockColor),
+              _stat(
+                '${producto.stock}',
+                producto.stock <= 5
+                    ? '⚠ Stock crítico'
+                    : producto.stock <= 20
+                        ? '↓ Stock bajo'
+                        : 'Stock',
+                stockColor,
+              ),
             ],
           ),
         ],
@@ -255,8 +282,9 @@ class _ProductoCard extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
-          color: color.withOpacity(0.1),
+          color: color.withValues(alpha: 0.1),
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: color.withValues(alpha: 0.2)),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,

@@ -24,7 +24,44 @@ class LocalNlpService {
     return buf.toString().toLowerCase().trim();
   }
 
-  // ── Extracción de número ──────────────────────────────────────────────────────
+  // ── Convierte números escritos a dígitos (ES + EN) ───────────────────────────
+  // Permite frases como "compra de arroz diez unidades a cincuenta bolivianos"
+  static String _preprocesar(String seg) {
+    const nums = {
+      r'\bcero\b': '0',
+      r'\bunos?\b': '1', r'\bunas?\b': '1', r'\bone\b': '1',
+      r'\bdos\b': '2',  r'\btwo\b': '2',
+      r'\btres\b': '3', r'\bthree\b': '3',
+      r'\bcuatro\b': '4', r'\bfour\b': '4',
+      r'\bcinco\b': '5', r'\bfive\b': '5',
+      r'\bseis\b': '6',  r'\bsix\b': '6',
+      r'\bsiete\b': '7', r'\bseven\b': '7',
+      r'\bocho\b': '8',  r'\beight\b': '8',
+      r'\bnueve\b': '9', r'\bnine\b': '9',
+      r'\bdiez\b': '10', r'\bten\b': '10',
+      r'\bonce\b': '11', r'\beleven\b': '11',
+      r'\bdoce\b': '12', r'\btwelve\b': '12',
+      r'\bquince\b': '15', r'\bfifteen\b': '15',
+      r'\bveinte\b': '20', r'\btwenty\b': '20',
+      r'\bveinticinco\b': '25',
+      r'\btreinta\b': '30', r'\bthirty\b': '30',
+      r'\bcuarenta\b': '40', r'\bforty\b': '40',
+      r'\bcincuenta\b': '50', r'\bfifty\b': '50',
+      r'\bsesenta\b': '60', r'\bsixty\b': '60',
+      r'\bsetenta\b': '70', r'\bseventy\b': '70',
+      r'\bochenta\b': '80', r'\beighty\b': '80',
+      r'\bnoventa\b': '90', r'\bninety\b': '90',
+      r'\bcien(to)?\b': '100', r'\bhundred\b': '100',
+      r'\bdoscientos\b': '200', r'\btrescientos\b': '300',
+      r'\bquinientos\b': '500', r'\bochocientos\b': '800',
+      r'\bmil\b': '1000', r'\bthousand\b': '1000',
+    };
+    var s = seg;
+    nums.forEach((pat, rep) {
+      s = s.replaceAll(RegExp(pat, caseSensitive: false), rep);
+    });
+    return s;
+  }
 
   // ── Punto de entrada principal ────────────────────────────────────────────────
 
@@ -132,7 +169,23 @@ class LocalNlpService {
   Map<String, dynamic>? _parsearSegmento(String seg) {
     // Primero quitamos saludos/cortesías del inicio
     seg = _quitarSaludo(seg);
+    // Convertir números escritos a dígitos ("diez" → "10", "cincuenta" → "50")
+    seg = _preprocesar(seg);
     final n = _norm(seg);
+
+    // ── AYUDA / HELP ──────────────────────────────────────────────────────────
+    if (_contieneAlguna(n, [
+      'ayuda', 'help', 'que puedes hacer', 'que sabes hacer',
+      'como te uso', 'comandos', 'instrucciones', 'que puedo decir',
+      'que puedo pedirte', 'what can you do', 'show commands',
+    ])) return _accion('sistema', 'ayuda', {});
+
+    // ── "registrar a X como cliente/usuario" ──────────────────────────────────
+    // Cubre: "registrar a Juan Perez como cliente", "añade a Maria como usuario"
+    if (_contieneAlguna(n, [
+      'como cliente', 'como usuario',
+      'as a client', 'as client', 'as customer', 'as a customer', 'as a user',
+    ])) return _parsearCrearCliente(seg);
 
     // ── CLIENTE / CLIENT ───────────────────────────────────────────────────────
     if (_contieneAlguna(n, [
@@ -151,11 +204,20 @@ class LocalNlpService {
     ])) return _accion('cliente', 'listar', {});
 
     if (_contieneAlguna(n, [
+      'actualizar cliente', 'modificar cliente', 'editar cliente', 'cambiar datos de',
+      'update client', 'edit client', 'modify client',
+    ])) return _parsearActualizarCliente(seg);
+
+    if (_contieneAlguna(n, [
       'eliminar cliente', 'borrar cliente',
       'delete client', 'remove client', 'delete customer',
     ])) {
       final id = _extraerParam(seg, ['id', 'ID']);
-      return _accion('cliente', 'eliminar', {'id': id ?? ''});
+      final nombre = _extraerPalabraluegoDe(seg, ['cliente', 'client', 'customer', 'usuario']);
+      return _accion('cliente', 'eliminar', {
+        if (id != null) 'id': id,
+        if (id == null && nombre != null) 'nombre': nombre,
+      });
     }
 
     // ── PRODUCTO / PRODUCT ─────────────────────────────────────────────────────
@@ -242,6 +304,30 @@ class LocalNlpService {
       return _accion('venta', 'cancelar', {'id': id ?? ''});
     }
 
+    // ── Prefijos genéricos: "dame", "quiero ver", "muéstrame", "cuántos" ────────
+    // Estas frases llegan aquí después de no coincidir con ningún patrón previo.
+    // Se detecta la entidad ERP mencionada y se devuelve la acción de listar.
+    if (_contieneAlguna(n, [
+      'dame', 'quiero ver', 'muestrame', 'muéstrame', 'ensenami', 'enseñame',
+      'necesito ver', 'necesito saber', 'show me', 'give me', 'tell me',
+    ]) || _contieneAlguna(n, ['cuantos', 'cuantas', 'how many', 'cuantos hay', 'cuantas hay'])) {
+      if (_contieneAlguna(n, ['cliente', 'customer', 'client'])) {
+        return _accion('cliente', 'listar', {});
+      }
+      if (_contieneAlguna(n, ['producto', 'product', 'articulo', 'articulos', 'catalogo'])) {
+        return _accion('producto', 'listar', {});
+      }
+      if (_contieneAlguna(n, ['venta', 'sale', 'ventas', 'sales'])) {
+        return _accion('venta', 'listar', {});
+      }
+      if (_contieneAlguna(n, ['compra', 'purchase', 'compras', 'orden', 'order', 'pedido'])) {
+        return _accion('compra', 'listar', {});
+      }
+      if (_contieneAlguna(n, ['movimiento', 'historial', 'movement', 'history'])) {
+        return _accion('inventario', 'listar_movimientos', {});
+      }
+    }
+
     return null; // No reconocido
   }
 
@@ -250,11 +336,12 @@ class LocalNlpService {
   Map<String, dynamic> _parsearCrearCliente(String seg) {
     final stopWords = {
       'registrar', 'registra', 'crear', 'crea', 'nuevo', 'agregar', 'añadir',
-      'cliente', 'usuario', 'user',                          // ← "usuario" ignorado
+      'cliente', 'usuario', 'user',
       'register', 'create', 'add', 'new', 'client', 'customer',
-      'nombre', 'apellido', 'email', 'correo',               // ← "correo" ignorado
-      'telefono', 'celular', 'tel', 'cel',                   // ← "celular" ignorado
+      'nombre', 'apellido', 'email', 'correo',
+      'telefono', 'celular', 'tel', 'cel',
       'name', 'lastname', 'phone', 'con', 'el', 'la', 'de',
+      'a', 'como', 'as', 'al', 'un', 'una', // ← cubre "registrar a X como cliente"
     };
 
     // Limpiar prefijos de campo como "correo:" o "celular:" antes de extraer
@@ -291,6 +378,48 @@ class LocalNlpService {
       'apellido': apellido,
       if (email != null) 'email': email,
       if (telefono != null) 'telefono': telefono,
+    });
+  }
+
+  Map<String, dynamic> _parsearActualizarCliente(String seg) {
+    final n = _norm(seg);
+
+    // Extraer el nombre del cliente que se va a actualizar
+    // Patrones: "actualizar cliente Juan", "editar datos de Juan Perez"
+    final nombreBusqueda = _extraerPalabraluegoDe(seg, [
+      'cliente', 'client', 'customer', 'usuario', 'datos de',
+    ]);
+
+    // Extraer email nuevo si está presente
+    final emailMatch = RegExp(r'[\w.+-]+@[\w-]+\.\w+').firstMatch(seg);
+    final nuevoEmail = emailMatch?.group(0);
+
+    // Extraer teléfono nuevo (7+ dígitos)
+    final telMatch = RegExp(r'\b\d{7,}\b').firstMatch(seg);
+    final nuevoTelefono = telMatch?.group(0);
+
+    // Extraer nuevo nombre: "cambiar nombre a Carlos" / "nuevo nombre Pedro"
+    String? nuevoNombre;
+    final nombreMatch = RegExp(
+      r'(?:nombre\s+a|nuevo\s+nombre|name\s+to)\s+(\w+)',
+      caseSensitive: false,
+    ).firstMatch(n);
+    if (nombreMatch != null) nuevoNombre = nombreMatch.group(1);
+
+    // Extraer nuevo apellido
+    String? nuevoApellido;
+    final apellidoMatch = RegExp(
+      r'(?:apellido\s+a|nuevo\s+apellido|lastname\s+to)\s+(\w+)',
+      caseSensitive: false,
+    ).firstMatch(n);
+    if (apellidoMatch != null) nuevoApellido = apellidoMatch.group(1);
+
+    return _accion('cliente', 'actualizar', {
+      if (nombreBusqueda != null) 'nombre': nombreBusqueda,
+      if (nuevoNombre != null)    'nuevoNombre': nuevoNombre,
+      if (nuevoApellido != null)  'nuevoApellido': nuevoApellido,
+      if (nuevoEmail != null)     'nuevoEmail': nuevoEmail,
+      if (nuevoTelefono != null)  'nuevoTelefono': nuevoTelefono,
     });
   }
 
@@ -494,7 +623,7 @@ class LocalNlpService {
           .where((w) => w.isNotEmpty && !RegExp(r'^\d').hasMatch(w))
           .take(2)
           .toList();
-      if (palabras.isNotEmpty) return palabras.join(' ');
+      if (palabras.isNotEmpty) return palabras.take(3).join(' ');
     }
     return null;
   }

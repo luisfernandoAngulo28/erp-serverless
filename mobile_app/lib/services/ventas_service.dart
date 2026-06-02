@@ -4,11 +4,13 @@ import '../config/api_config.dart';
 import '../models/venta.dart';
 
 class VentasService {
+  static const _timeout = Duration(seconds: 15);
+
   Future<List<Venta>> listar() async {
     final res = await http.get(
       Uri.parse(ApiConfig.ventas),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       final lista = data['ventas'] as List? ?? [];
@@ -21,7 +23,7 @@ class VentasService {
     final res = await http.get(
       Uri.parse(ApiConfig.ventaById(id)),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       return Venta.fromJson(data['venta']);
@@ -34,7 +36,7 @@ class VentasService {
       Uri.parse(ApiConfig.ventas),
       headers: ApiConfig.headers,
       body: jsonEncode(datos),
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 201) {
       final data = jsonDecode(res.body);
       return Venta.fromJson(data['venta']);
@@ -52,7 +54,7 @@ class VentasService {
     final res = await http.post(
       Uri.parse(ApiConfig.ventaCancelar(id)),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode != 200) {
       throw Exception('Error al cancelar venta: ${res.statusCode}');
     }
@@ -62,7 +64,7 @@ class VentasService {
     final res = await http.get(
       Uri.parse(ApiConfig.ventasReportes),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       return jsonDecode(res.body) as Map<String, dynamic>;
     }

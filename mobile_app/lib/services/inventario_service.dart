@@ -4,12 +4,14 @@ import '../config/api_config.dart';
 import '../models/inventario.dart';
 
 class InventarioService {
+  static const _timeout = Duration(seconds: 15);
+
   /// Obtiene el stock actual de todos los productos.
   Future<List<Inventario>> listar() async {
     final res = await http.get(
       Uri.parse(ApiConfig.inventario),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       final lista = data['inventario'] as List? ?? [];
@@ -23,7 +25,7 @@ class InventarioService {
     final res = await http.get(
       Uri.parse(ApiConfig.inventarioByProducto(productoId)),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       return Inventario.fromJson(data['inventario'] ?? data);
@@ -45,7 +47,7 @@ class InventarioService {
         'tipo': tipo,
         'cantidad': cantidad,
       }),
-    );
+    ).timeout(_timeout);
     if (res.statusCode != 200 && res.statusCode != 201) {
       final err = _tryParseError(res.body);
       throw Exception(err ?? 'Error al registrar movimiento: ${res.statusCode}');
@@ -83,7 +85,7 @@ class InventarioService {
     final res = await http.get(
       Uri.parse(ApiConfig.inventarioAlertas),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       return List<Map<String, dynamic>>.from(data['alertas'] ?? []);
@@ -96,7 +98,7 @@ class InventarioService {
     final res = await http.get(
       Uri.parse(ApiConfig.inventarioMovimientos),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       final lista = data['movimientos'] as List? ?? [];

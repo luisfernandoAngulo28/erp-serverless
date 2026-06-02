@@ -19,10 +19,8 @@ class ApiConfig {
 
   static String get IA_URL => useLocalIA ? IA_URL_LOCAL : IA_URL_EC2;
 
-  // ── Gemini API Key ───────────────────────────────────────────────────────────
-  // Obtener en: https://aistudio.google.com/app/apikey (gratuito)
-  // Modelo usado: gemini-1.5-flash (rápido y gratuito para desarrollo)
-  static const String geminiApiKey = 'AIzaSyBoiw7vUsWVFwcutmmvHbTYiewgTbkFijk';
+  // ── Gemini (no usado — modo removido de la UI) ──────────────────────────────
+  static const String geminiApiKey = '';
 
   // ── Headers por defecto ──────────────────────────────────────────────────────
   static Map<String, String> get headers => {

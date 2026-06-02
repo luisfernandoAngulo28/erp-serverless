@@ -1,94 +1,131 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
+import 'package:whisper_flutter_new/whisper_flutter_new.dart';
 
-/// WhisperService — Modelo preentrenado de HuggingFace para Speech-to-Text.
+/// WhisperService — Transcripción local con whisper.cpp (sin internet).
 ///
-/// Usa el modelo `openai/whisper-large-v3` vía la Inference API de HuggingFace.
-/// Flujo:
-///   1. Solicita permiso de micrófono.
-///   2. Graba audio en formato WAV usando el paquete `record`.
-///   3. Envía el archivo de audio a la Inference API de HuggingFace.
-///   4. Devuelve el texto transcrito.
-///
-/// Ventaja vs STT nativo:
-///   • Usa un modelo preentrenado (Whisper), no el motor del SO.
-///   • Soporta múltiples idiomas sin configuración adicional.
-///   • Demuestra el concepto de "modelo preentrenado desde HuggingFace".
-///
-/// Referencia: https://huggingface.co/openai/whisper-large-v3
+/// whisper_flutter_new espera: ggml-base.bin / ggml-small.bin
+/// Se aceptan todos los nombres que puede tener el archivo descargado
+/// y se copian al directorio privado con el nombre correcto.
 class WhisperService {
-  // ── Configuración ──────────────────────────────────────────────────────────
-  /// API Key de HuggingFace (Inference API).
-  /// Obtener en: https://huggingface.co/settings/tokens
-  /// Para demo, se puede usar el endpoint público (con límite de tasa).
-  static const String _hfToken = 'hf_demo'; // ← reemplazar con tu token HF
+  // ── Mapeo: nombre en Descargas → (WhisperModel, nombre destino) ───────────
+  static const _modelMap = [
+    // Nombres estándar whisper.cpp
+    _ModelEntry('ggml-base.bin',      WhisperModel.base,  'ggml-base.bin'),
+    _ModelEntry('ggml-small.bin',     WhisperModel.small, 'ggml-small.bin'),
+    // Nombres sin guion (ej: whisperbase.bin, whispersmall.bin)
+    _ModelEntry('whisperbase.bin',    WhisperModel.base,  'ggml-base.bin'),
+    _ModelEntry('whispersmall.bin',   WhisperModel.small, 'ggml-small.bin'),
+    // Nombres con extensión .ggml
+    _ModelEntry('whisper-base.ggml',  WhisperModel.base,  'ggml-base.bin'),
+    _ModelEntry('whisper-small.ggml', WhisperModel.small, 'ggml-small.bin'),
+    _ModelEntry('ggml-base.ggml',     WhisperModel.base,  'ggml-base.bin'),
+    _ModelEntry('ggml-small.ggml',    WhisperModel.small, 'ggml-small.bin'),
+  ];
 
-  /// Modelo Whisper en HuggingFace.
-  /// Alternativas: openai/whisper-small, openai/whisper-medium
-  static const String _modelId = 'openai/whisper-large-v3';
+  static const List<String> _searchDirs = [
+    '/storage/emulated/0/Download',
+    '/sdcard/Download',
+    '/storage/emulated/0/Downloads',
+    '/sdcard/Downloads',
+  ];
 
-  static String get _inferenceUrl =>
-      'https://api-inference.huggingface.co/models/$_modelId';
+  // ── Cache de modelo listo ─────────────────────────────────────────────────
+  static WhisperModel? _modelCache;
+  static String? _modelDirCache;
 
-  // ── Grabación ──────────────────────────────────────────────────────────────
+  // ── Grabación ─────────────────────────────────────────────────────────────
   final AudioRecorder _recorder = AudioRecorder();
   bool _grabando = false;
   String? _archivoTemporal;
 
   bool get estaGrabando => _grabando;
 
-  // ── Callbacks ──────────────────────────────────────────────────────────────
-  /// Llamado cuando cambia el estado de grabación.
   void Function(bool grabando)? onEstadoGrabacion;
-
-  /// Llamado con el volumen del micrófono [0.0 - 1.0] durante grabación.
   void Function(double volumen)? onVolumen;
 
-  // ── Inicialización ─────────────────────────────────────────────────────────
+  // ── Detección y preparación del modelo ───────────────────────────────────
 
-  /// Solicita permisos de micrófono. Retorna true si están concedidos.
+  /// Busca el modelo en Downloads, lo copia al dir privado con el nombre
+  /// esperado por whisper_flutter_new y retorna (WhisperModel, modelDir).
+  /// Retorna null si no hay ningún modelo disponible.
+  static Future<({WhisperModel model, String dir})?> _prepararModelo() async {
+    if (_modelCache != null && _modelDirCache != null) {
+      return (model: _modelCache!, dir: _modelDirCache!);
+    }
+
+    final appDir = (await getApplicationSupportDirectory()).path;
+
+    // 1. Verificar si ya están copiados
+    for (final entry in _modelMap) {
+      final destino = '$appDir/${entry.destName}';
+      if (await File(destino).exists()) {
+        _modelCache = entry.whisperModel;
+        _modelDirCache = appDir;
+        return (model: entry.whisperModel, dir: appDir);
+      }
+    }
+
+    // 2. Buscar en Downloads y copiar
+    for (final srcDir in _searchDirs) {
+      for (final entry in _modelMap) {
+        final origen = '$srcDir/${entry.srcName}';
+        if (!await File(origen).exists()) continue;
+
+        final destino = '$appDir/${entry.destName}';
+        await File(origen).copy(destino);
+        _modelCache = entry.whisperModel;
+        _modelDirCache = appDir;
+        return (model: entry.whisperModel, dir: appDir);
+      }
+    }
+
+    return null; // no encontrado
+  }
+
+  /// true si hay modelo disponible (ya copiado o en Downloads).
+  static Future<bool> modeloDisponible() async {
+    final resultado = await _prepararModelo();
+    return resultado != null;
+  }
+
+  // ── Permisos ──────────────────────────────────────────────────────────────
+
   static Future<bool> solicitarPermisos() async {
     final status = await Permission.microphone.request();
     return status.isGranted;
   }
 
-  /// Verifica si el servicio está disponible (permisos + grabadora funcional).
   static Future<bool> estaDisponible() async {
     final tienePermiso = await Permission.microphone.isGranted;
     if (!tienePermiso) return false;
     return await AudioRecorder().hasPermission();
   }
 
-  // ── Grabación de audio ─────────────────────────────────────────────────────
+  // ── Grabación de audio ────────────────────────────────────────────────────
 
-  /// Inicia la grabación de audio en un archivo WAV temporal.
-  /// Retorna true si la grabación comenzó correctamente.
   Future<bool> iniciarGrabacion() async {
     if (_grabando) return false;
 
-    // Verificar permiso
     final tienePermiso = await _recorder.hasPermission();
     if (!tienePermiso) {
       final concedido = await solicitarPermisos();
       if (!concedido) return false;
     }
 
-    // Ruta del archivo temporal
     final dir = await getTemporaryDirectory();
-    _archivoTemporal = '${dir.path}/whisper_input_${DateTime.now().millisecondsSinceEpoch}.wav';
+    _archivoTemporal =
+        '${dir.path}/whisper_input_${DateTime.now().millisecondsSinceEpoch}.wav';
 
-    // Iniciar grabación en WAV (Whisper acepta WAV, MP3, FLAC, OGG)
     await _recorder.start(
       const RecordConfig(
         encoder: AudioEncoder.wav,
-        sampleRate: 16000, // Whisper opera a 16kHz
-        numChannels: 1,    // Mono
+        sampleRate: 16000, // whisper.cpp opera a 16kHz
+        numChannels: 1,
         bitRate: 128000,
       ),
       path: _archivoTemporal!,
@@ -96,14 +133,10 @@ class WhisperService {
 
     _grabando = true;
     onEstadoGrabacion?.call(true);
-
-    // Iniciar monitoreo de amplitud para el indicador visual
     _iniciarMonitoreoVolumen();
-
     return true;
   }
 
-  /// Detiene la grabación y retorna la ruta del archivo WAV.
   Future<String?> detenerGrabacion() async {
     if (!_grabando) return null;
     final ruta = await _recorder.stop();
@@ -112,13 +145,11 @@ class WhisperService {
     return ruta ?? _archivoTemporal;
   }
 
-  /// Cancela la grabación sin procesar el audio.
   Future<void> cancelarGrabacion() async {
     if (!_grabando) return;
     await _recorder.cancel();
     _grabando = false;
     onEstadoGrabacion?.call(false);
-    // Limpiar archivo temporal
     if (_archivoTemporal != null) {
       try {
         final f = File(_archivoTemporal!);
@@ -128,7 +159,6 @@ class WhisperService {
   }
 
   void _iniciarMonitoreoVolumen() {
-    // Monitorear amplitud cada 100ms
     Timer.periodic(const Duration(milliseconds: 100), (timer) async {
       if (!_grabando) {
         timer.cancel();
@@ -136,65 +166,44 @@ class WhisperService {
       }
       try {
         final amp = await _recorder.getAmplitude();
-        // Normalizar: amp.current está en dB (negativo), mapeamos a [0,1]
         final normalizado = ((amp.current + 60) / 60).clamp(0.0, 1.0);
         onVolumen?.call(normalizado);
       } catch (_) {}
     });
   }
 
-  // ── Transcripción ──────────────────────────────────────────────────────────
+  // ── Transcripción local ───────────────────────────────────────────────────
 
-  /// Transcribe el audio desde [rutaArchivo] usando Whisper en HuggingFace.
-  /// Retorna el texto transcrito, o null si hubo error.
+  /// Transcribe [rutaArchivo] con el modelo .ggml local (sin internet).
   Future<String?> transcribir(String rutaArchivo) async {
     final archivo = File(rutaArchivo);
     if (!await archivo.exists()) return null;
 
-    final bytes = await archivo.readAsBytes();
-
-    // Enviar a la Inference API de HuggingFace
-    final response = await http
-        .post(
-          Uri.parse(_inferenceUrl),
-          headers: {
-            'Authorization': 'Bearer $_hfToken',
-            'Content-Type': 'audio/wav',
-          },
-          body: bytes,
-        )
-        .timeout(const Duration(seconds: 30));
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      // La API retorna: {"text": "transcripción aquí"}
-      return (data['text'] ?? '').toString().trim();
+    final modeloInfo = await _prepararModelo();
+    if (modeloInfo == null) {
+      throw Exception(
+        'No se encontró modelo Whisper.\n'
+        'Descarga whisper-base.ggml o whisper-small.ggml en tu carpeta Descargas.',
+      );
     }
 
-    if (response.statusCode == 503) {
-      // Modelo cargando — esperar y reintentar una vez
-      await Future.delayed(const Duration(seconds: 10));
-      final retry = await http
-          .post(
-            Uri.parse(_inferenceUrl),
-            headers: {
-              'Authorization': 'Bearer $_hfToken',
-              'Content-Type': 'audio/wav',
-            },
-            body: bytes,
-          )
-          .timeout(const Duration(seconds: 30));
-      if (retry.statusCode == 200) {
-        final data = jsonDecode(retry.body);
-        return (data['text'] ?? '').toString().trim();
-      }
-    }
+    final whisper = Whisper(
+      model: modeloInfo.model,
+      modelDir: modeloInfo.dir,
+    );
 
-    return null;
+    final result = await whisper.transcribe(
+      transcribeRequest: TranscribeRequest(
+        audio: rutaArchivo,
+        isTranslate: false,
+        language: 'es',
+      ),
+    );
+
+    return result.text.trim();
   }
 
-  /// Flujo completo: graba por [duracion] segundos y retorna la transcripción.
-  /// Útil para demo o testing rápido.
+  /// Graba [duracion] segundos y retorna la transcripción.
   Future<String?> grabarYTranscribir({
     Duration duracion = const Duration(seconds: 5),
   }) async {
@@ -208,7 +217,6 @@ class WhisperService {
 
     final transcripcion = await transcribir(rutaArchivo);
 
-    // Limpiar archivo temporal
     try {
       final f = File(rutaArchivo);
       if (await f.exists()) await f.delete();
@@ -217,10 +225,18 @@ class WhisperService {
     return transcripcion;
   }
 
-  // ── Limpieza ───────────────────────────────────────────────────────────────
+  // ── Limpieza ──────────────────────────────────────────────────────────────
 
   Future<void> dispose() async {
     if (_grabando) await cancelarGrabacion();
     await _recorder.dispose();
   }
+}
+
+/// Entrada del mapa de modelos.
+class _ModelEntry {
+  final String srcName;
+  final WhisperModel whisperModel;
+  final String destName;
+  const _ModelEntry(this.srcName, this.whisperModel, this.destName);
 }

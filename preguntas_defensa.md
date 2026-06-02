@@ -1,174 +1,272 @@
-# Preguntas de Defensa (Clases) - ERP Inteligente
+# Preguntas de Defensa — ERP Inteligente (Presentación 6)
 
-Este documento contiene las respuestas a las preguntas del ingeniero, **respaldadas con fragmentos de código exactos** de tu proyecto para que puedas visualizarlas y mostrarlas en clase si te lo piden.
+Respuestas respaldadas con **fragmentos de código exactos y actualizados** del proyecto.
 
 ---
 
-### 1. ¿Muéstreme el path donde tiene el modelo?
-Tenemos distintos modelos alojados en distintas partes. 
+## 1. ¿Muéstreme el path donde tiene el modelo?
 
-**A. El Modelo Local (Gemma GGUF):**
-En `on_device_llm_service.dart`, busca el archivo en el directorio privado o en la carpeta Descargas.
+El proyecto tiene **dos modelos locales** — ambos corren en el dispositivo, sin internet.
+
+### A. Modelo de Lenguaje (Qwen2.5-3B — LLM para ReAct)
+`on_device_llm_service.dart` busca el archivo en múltiples rutas de forma automática:
+
 ```dart
 // on_device_llm_service.dart
-static const String _modelFileName = 'gemma-2-2b-it-Q4_K_M.gguf';
+static const String _modelFileName = 'Qwen2.5-3B-Instruct-Q4_K_M.gguf';
 
-// Buscamos primero en el directorio privado de la App
-static Future<String> _privateModelPath() async {
-  final dir = await getApplicationDocumentsDirectory();
-  return '${dir.path}/$_modelFileName';
-}
+// Nombres alternativos que puede tener el archivo descargado
+static const List<String> _modelAltNames = [
+  'Qwen2.5-3B-Instruct-Q4_K_M.gguf',
+  'qwen2.5-3b-instruct-q4_k_m.gguf',
+];
 
-// O rutas automáticas en descargas
-static const List<String> _rutasDescargas = [
-  '/storage/emulated/0/Download/$_modelFileName',
+// Rutas donde busca automáticamente en el teléfono
+static const List<String> _searchDirs = [
+  '/storage/emulated/0/Download',
+  '/sdcard/Download',
 ];
 ```
 
-**B. El Modelo de Voz (Whisper):**
-En `whisper_service.dart`, apunta directamente a la URL de Hugging Face.
+Orden de búsqueda: directorio privado → SharedPreferences → Descargas.
+
+### B. Modelo de Voz (Whisper — Speech-to-Text local)
+`whisper_service.dart` busca los archivos `.ggml` en la carpeta Descargas:
+
 ```dart
 // whisper_service.dart
-static const String _modelId = 'openai/whisper-large-v3';
-final url = Uri.parse('https://api-inference.huggingface.co/models/$_modelId');
+static const List<String> _modelNames = [
+  'whisper-base.ggml',   // 74 MB — más rápido
+  'whisper-small.ggml',  // 244 MB — más preciso
+];
+
+static const List<String> _searchDirs = [
+  '/storage/emulated/0/Download',
+  '/sdcard/Download',
+];
+
+// Busca y copia al directorio privado con el nombre que espera whisper.cpp
+static Future<String?> encontrarModelo() async { ... }
+```
+
+**Ambos modelos corren 100% offline en el dispositivo.**
+
+---
+
+## 2. ¿Dónde guarda las respuestas que le pasa el modelo?
+
+El modelo responde token a token. Los tokens se acumulan en un `StringBuffer` dentro del servicio y el resultado se guarda en la lista de mensajes de la UI.
+
+```dart
+// on_device_llm_service.dart — acumulación de tokens
+final buffer = StringBuffer();
+sub = _llamaParent!.stream.listen(
+  (token) => buffer.write(token),  // cada token llega aquí
+);
+final promptId = await _llamaParent!.sendPrompt(prompt);
+_llamaParent!.completions.listen((event) {
+  if (event.promptId == promptId) {
+    completer.complete(buffer.toString().trim()); // respuesta completa
+  }
+});
+```
+
+```dart
+// ia_chat_screen.dart — se guarda en la lista de mensajes de la UI
+setState(() {
+  _messages.removeWhere((m) => m.isLoading);
+  _cargando = false;
+  for (final r in resultados) {
+    _messages.add(
+      r.exito ? IaMessage.resultado(r.mensaje) : IaMessage.error(r.mensaje),
+    );
+  }
+});
 ```
 
 ---
 
-### 2. ¿Dónde guarda las respuestas que le pasa el modelo?
-Cuando el modelo responde, nos entrega un texto crudo que es procesado y luego enviado a la interfaz gráfica.
+## 3. ¿Dónde hace el patrón ReAct y qué hace?
 
-1. En `ia_service.dart`, se extrae el JSON usando la función `_extraerJson`.
-2. Una vez ejecutada la orden en el backend, el resultado se guarda en la memoria de la interfaz usando Provider.
+El patrón **ReAct (Reasoning + Acting)** está en `ejecutarReAct()` dentro de `ia_service.dart`.
 
-```dart
-// ia_service.dart
-// 1. Obtenemos el texto crudo de Gemini/Ollama
-String respuestaLlm = await _llamarLlm(historial.toString());
-
-// 2. Extraemos solo el JSON de la respuesta
-final jsonStr = _extraerJson(respuestaLlm);
-
-// 3. El ToolActionExecutor lo ejecuta y devuelve un ToolActionResult
-final resultado = await executor.ejecutar(action);
-resultados.add(resultado);
-```
-
-Para que se vea en pantalla, se almacena en la lista de mensajes:
-```dart
-// chat_provider.dart
-final List<IaMessage> _mensajes = [];
-
-void addMensaje(IaMessage msg) {
-  _mensajes.insert(0, msg);
-  notifyListeners(); // Actualiza la pantalla
-}
-```
-
----
-
-### 3. ¿Dónde hace el patrón ReAct y qué hace?
-El patrón ReAct está implementado en la función **`ejecutarReAct`** del archivo `ia_service.dart`. 
-Ejecuta un bucle `for` donde el modelo "Piensa", ejecuta una "Acción", y guarda la "Observación".
+Ciclo: el modelo **piensa** (Thought) → decide una herramienta (Action) → la app ejecuta el HTTP real → el resultado se inyecta de vuelta al contexto (Observation) → el modelo decide si hay más acciones.
 
 ```dart
 // ia_service.dart
-Future<List<ToolActionResult>> ejecutarReAct(...) async {
-  final resultados = <ToolActionResult>[];
-  final historial = StringBuffer()..writeln(_systemPromptReAct);
+Future<List<ToolActionResult>> ejecutarReAct(String userPrompt, ...) async {
 
-  for (var i = 0; i < maxIteraciones; i++) {
-    // THOUGHT: El modelo lee el historial y decide qué herramienta usar
-    String respuestaLlm = await _llamarLlm(historial.toString());
-    
-    // ACTION: Extraemos la herramienta ("crear cliente")
+  // Contexto que crece en cada vuelta del bucle
+  final historial = StringBuffer()
+    ..writeln(_systemPromptReAct)   // Especificación OpenAPI 3.0
+    ..writeln('Instrucción del usuario: $userPrompt');
+
+  for (var i = 0; i < 8; i++) {    // máx 8 iteraciones
+
+    // ── THOUGHT: el LLM lee el historial y decide qué herramienta usar
+    final respuestaLlm = await _llamarLlm(historial.toString());
     final action = jsonDecode(_extraerJson(respuestaLlm));
-    if (action['tool'] == 'finalizado') break;
 
-    // Ejecutamos la herramienta en nuestro backend
+    if (action['tool'] == 'finalizado') break;  // el modelo terminó
+
+    // ── ACTION: ejecutar la herramienta → llamada HTTP real al ERP
+    historial.writeln('Action: ${jsonEncode(action)}');
     final resultado = await executor.ejecutar(action);
 
-    // OBSERVATION: Guardamos el resultado de vuelta en el historial
+    // ── OBSERVATION: inyectar resultado para que el LLM continúe
     historial.writeln('Observation: ${resultado.mensaje}');
+    final id = resultado.data?['id']?.toString();
+    if (id != null) historial.writeln('id=$id'); // pasa el ID al siguiente turno
   }
-  return resultados;
 }
 ```
 
 ---
 
-### 4. ¿En qué momento hacemos la consulta con el modelo?
-Ocurre exactamente cuando el usuario **envía el mensaje de texto** en la pantalla del Chat (`ia_chat_screen.dart`).
+## 4. ¿En qué momento hacemos la consulta con el modelo?
+
+Exactamente cuando el usuario pulsa **Enviar** en la pantalla de chat (`ia_chat_screen.dart`):
 
 ```dart
 // ia_chat_screen.dart
-void _enviarMensaje(String texto) async {
-  // Mostramos el mensaje en pantalla
-  final msgUsuario = IaMessage(texto: texto, esUsuario: true);
-  provider.addMensaje(msgUsuario);
+Future<void> _enviar([String? textoFijo]) async {
+  final texto = (textoFijo ?? _ctrl.text).trim();
+  if (texto.isEmpty || _cargando) return;
 
-  // AQUÍ se llama a la consulta con el modelo
-  final resultados = await _iaService.ejecutarReAct(texto, executor: executor);
-  
-  // Se muestran los resultados visuales (globos verdes)
+  setState(() {
+    _messages.add(IaMessage.user(texto));
+    _cargando = true;
+  });
+
+  // AQUÍ se activa el bucle ReAct con el LLM on-device
+  final resultados = await _service.ejecutarReAct(
+    texto,
+    executor: _executor,
+    onStep: (stepMsg, esDecisionLlm) {
+      // Muestra en tiempo real cada Thought y cada resultado
+      setState(() => _messages.add(IaMessage.pensando(stepMsg)));
+    },
+  );
 }
 ```
 
 ---
 
-### 5. ¿Dónde guarda los turnos conversacionales?
-Los turnos (el historial de pasos del ciclo ReAct) se guardan **temporalmente en la variable `historial`** dentro de la misma función `ejecutarReAct`. Es un `StringBuffer` que crece en cada iteración.
+## 5. ¿Dónde guarda los turnos conversacionales?
+
+Los turnos del ciclo ReAct se guardan temporalmente en el `StringBuffer historial` dentro de `ejecutarReAct`. Crece en cada iteración y se destruye al terminar la instrucción.
 
 ```dart
-// ia_service.dart
+// ia_service.dart — el historial crece turno a turno
 final historial = StringBuffer()
-  ..writeln(_systemPromptReAct)
-  ..writeln('---')
-  ..writeln('Instrucción del usuario: $userPrompt')
-  ..writeln();
+  ..writeln(_systemPromptReAct)          // Turno 0: specs OpenAPI
+  ..writeln('Instrucción del usuario: $userPrompt');
 
-// Dentro del ciclo for, se guardan los turnos:
+// Turno 1 (dentro del for):
 historial
-  ..writeln('Thought: LLM eligió ${action['tool']}.${action['action']}')
-  ..writeln('Action: ${jsonEncode(action)}');
+  ..writeln('Thought: LLM eligió cliente.crear')
+  ..writeln('Action: {"tool":"cliente","action":"crear",...}')
+  ..writeln('Observation: ✅ Cliente creado')
+  ..writeln('id=uuid-abc-123');           // ID para el siguiente turno
+
+// Turno 2: el LLM ve TODO el historial anterior y decide la siguiente acción
 ```
 
 ---
 
-## 🎯 Preguntas Extras de Defensa
+## 6. ¿Qué pasa si el LLM falla en tiempo de ejecución?
 
-### 6. ¿Qué pasa si le pido al modelo que compre arroz, pero Gemini falla?
-Tenemos un **Fallback Automático**. El bloque `catch` atrapa el error silenciosamente y redirige la instrucción al **Parser Local** (`_nlp`).
+Existe un **fallback automático al Parser local** (100% Dart, sin modelo ni servidor):
 
 ```dart
 // ia_service.dart
 try {
   respuestaLlm = await _llamarLlm(historial.toString());
 } catch (e) {
-  if (modoActivo == IaMode.gemini) {
-    onFallbackToParser?.call('⚠️ Gemini falló. Usando Parser local como respaldo.');
-    // Hacemos Fallback al Parser Local (100% Offline)
+  if (modoActivo == IaMode.onDevice) {
+    onDeviceFailed = true;
+    onFallbackToParser?.call('⚠️ LLM falló. Usando Parser local.');
+    // Fallback: el Parser Dart procesa la instrucción sin LLM
     return _ejecutarConParserLocal(userPrompt, executor: executor, onStep: onStep);
   }
 }
 ```
 
-### 7. En el caso del micrófono, ¿cómo manda el audio a Hugging Face?
-En `whisper_service.dart`, utilizamos la librería `record` para grabar un `.wav`. Luego, lo leemos en bytes y lo enviamos en un POST HTTP directo a la Inference API.
+La UI muestra un banner naranja "Fallback activo: usando Parser local" para que sea transparente.
+
+---
+
+## 7. ¿Cómo funciona el micrófono / Whisper?
+
+Whisper corre **completamente local** con whisper.cpp vía el paquete `whisper_flutter_new`. No hay llamadas a internet.
 
 ```dart
-// whisper_service.dart
-final bytes = File(rutaArchivo).readAsBytesSync();
-
-final res = await http.post(
-  Uri.parse('https://api-inference.huggingface.co/models/openai/whisper-large-v3'),
-  headers: {
-    'Authorization': 'Bearer $_hfToken',
-    'Content-Type': 'audio/wav',
-  },
-  body: bytes, // Enviamos el audio grabado
+// whisper_service.dart — grabación con record (16kHz mono WAV)
+await _recorder.start(
+  const RecordConfig(
+    encoder: AudioEncoder.wav,
+    sampleRate: 16000,  // whisper.cpp requiere 16kHz
+    numChannels: 1,
+  ),
+  path: _archivoTemporal!,
 );
 
-final data = jsonDecode(res.body);
-return data['text']; // Devuelve el texto transcrito
+// Transcripción local con el modelo .ggml descargado
+Future<String?> transcribir(String rutaArchivo) async {
+  final modeloInfo = await _prepararModelo(); // busca whisper-base.ggml en Descargas
+
+  final whisper = Whisper(
+    model: modeloInfo.model,   // WhisperModel.base o WhisperModel.small
+    modelDir: modeloInfo.dir,  // directorio privado de la app
+  );
+
+  final result = await whisper.transcribe(
+    transcribeRequest: TranscribeRequest(
+      audio: rutaArchivo,
+      language: 'es',        // español
+      isTranslate: false,
+    ),
+  );
+  return result.text.trim(); // texto transcrito — sin internet
+}
 ```
+
+El texto transcrito se pasa directamente al bucle ReAct como si el usuario lo hubiera escrito.
+
+---
+
+## 8. ¿Por qué Qwen2.5-3B en vez de Gemma?
+
+Qwen2.5-3B tiene **tool calling nativo** — su arquitectura fue entrenada específicamente para generar llamadas a herramientas estructuradas en JSON. Gemma 2B solo puede imitar ese formato mediante prompt engineering, lo que es menos confiable.
+
+```dart
+// on_device_llm_service.dart
+// Qwen usa ChatML: <|im_start|>system/user/assistant<|im_end|>
+_llamaParent = LlamaParent(loadCommand, ChatMLFormat());
+
+// Gemma usaba: <start_of_turn>user\n...<end_of_turn>
+// _llamaParent = LlamaParent(loadCommand, GemmaFormat()); ← anterior
+```
+
+El system prompt le entrega la especificación OpenAPI 3.0 y Qwen decide autónomamente qué endpoint invocar.
+
+---
+
+## 9. ¿Dónde está la especificación OpenAPI?
+
+El archivo `openapi.yaml` (raíz del proyecto) define todos los endpoints en OpenAPI 3.0.3. Una versión condensada de esa spec se inyecta al inicio del system prompt del LLM:
+
+```dart
+// ia_service.dart — _systemPromptReAct (resumen)
+static const String _systemPromptReAct = '''
+Eres un agente ERP. Lees la especificación OpenAPI y eliges UN tool action por turno.
+
+OPENAPI 3.0 ENDPOINTS:
+POST /clientes {nombre:str,apellido:str} → {"tool":"cliente","action":"crear",...}
+GET  /clientes                           → {"tool":"cliente","action":"listar",...}
+POST /ventas   {producto,cantidad,clienteId} → {"tool":"venta","action":"registrar",...}
+...
+''';
+```
+
+El modelo no tiene las acciones hardcodeadas — las infiere leyendo la especificación en cada llamada.

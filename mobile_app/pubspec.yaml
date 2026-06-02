@@ -33,10 +33,12 @@ dependencies:
   # Permisos en tiempo de ejecución (micrófono para STT y Whisper)
   permission_handler: ^11.3.1
 
-  # Grabación de audio para Whisper (modelo preentrenado HuggingFace)
-  # Graba WAV a 16kHz mono — formato que acepta openai/whisper-large-v3
-  # v6+ requerida: compatible con record_platform_interface 1.5.0
+  # Grabación de audio para Whisper local (16kHz mono WAV — formato whisper.cpp)
   record: ^6.0.0
+
+  # Transcripción local con whisper.cpp — soporta modelos .ggml sin internet
+  # Compatible con whisper-small.ggml y whisper-base.ggml
+  whisper_flutter_new: 1.0.1
 
   # Gemini API — 4to modo de IA (Google Generative AI)
   google_generative_ai: ^0.4.6

@@ -4,11 +4,13 @@ import '../config/api_config.dart';
 import '../models/compra.dart';
 
 class ComprasService {
+  static const _timeout = Duration(seconds: 15);
+
   Future<List<Compra>> listar() async {
     final res = await http.get(
       Uri.parse(ApiConfig.compras),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       final lista = data['compras'] as List? ?? [];
@@ -21,7 +23,7 @@ class ComprasService {
     final res = await http.get(
       Uri.parse(ApiConfig.compraById(id)),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       return Compra.fromJson(data['compra']);
@@ -34,7 +36,7 @@ class ComprasService {
       Uri.parse(ApiConfig.compras),
       headers: ApiConfig.headers,
       body: jsonEncode(datos),
-    );
+    ).timeout(_timeout);
     if (res.statusCode == 201) {
       final data = jsonDecode(res.body);
       return Compra.fromJson(data['compra']);
@@ -53,7 +55,7 @@ class ComprasService {
       Uri.parse(ApiConfig.compraEstado(id)),
       headers: ApiConfig.headers,
       body: jsonEncode({'estado': estado}),
-    );
+    ).timeout(_timeout);
     if (res.statusCode != 200) {
       throw Exception('Error al actualizar estado: ${res.statusCode}');
     }
@@ -63,7 +65,7 @@ class ComprasService {
     final res = await http.post(
       Uri.parse(ApiConfig.compraRecibir(id)),
       headers: ApiConfig.headers,
-    );
+    ).timeout(_timeout);
     if (res.statusCode != 200) {
       throw Exception('Error al recibir compra: ${res.statusCode}');
     }
