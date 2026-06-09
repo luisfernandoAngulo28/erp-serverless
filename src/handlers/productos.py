@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from auth import check_role_access
-from http_utils import build_response, error_response, parse_json_body, resolve_table_name
+from http_utils import build_response, error_response, parse_json_body, resolve_table_name, to_json_safe, scan_all
 from tenant_utils import resolve_tenant_id, item_belongs_to_tenant
 
 # Inicializar cliente DynamoDB
@@ -17,21 +17,6 @@ productos_table_name = resolve_table_name(os.getenv('PRODUCTOS_TABLE'), 'product
 table = dynamodb.Table(productos_table_name)
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv('LOG_LEVEL', 'INFO').upper())
-
-
-def to_json_safe(value):
-    """
-    Convierte recursivamente valores Decimal de DynamoDB a tipos nativos de Python
-    para que json.dumps no falle.
-    """
-    if isinstance(value, list):
-        return [to_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {k: to_json_safe(v) for k, v in value.items()}
-    if isinstance(value, Decimal):
-        # Si no tiene parte decimal, devolver int; en caso contrario, float.
-        return int(value) if value % 1 == 0 else float(value)
-    return value
 
 
 def lambda_handler(event, context):
@@ -155,9 +140,7 @@ def listar_productos(tenant_id):
     Listar todos los productos.
     """
     try:
-        response_obj = table.scan(Limit=100)
-        productos = response_obj.get('Items', [])
-        productos = to_json_safe(productos)
+        productos = to_json_safe(scan_all(table))
         productos = [p for p in productos if item_belongs_to_tenant(p, tenant_id)]
         
         return response(200, {

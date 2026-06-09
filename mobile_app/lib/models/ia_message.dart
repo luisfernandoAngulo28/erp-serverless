@@ -13,6 +13,7 @@ class IaMessage {
   final bool isVoice;   // true si el mensaje de usuario vino por micrófono
   final DateTime timestamp;
   final bool isLoading;
+  final int? elapsedMs; // tiempo de inferencia LLM en ms (solo pensando)
 
   IaMessage({
     required this.id,
@@ -25,6 +26,7 @@ class IaMessage {
     this.isVoice = false,
     DateTime? timestamp,
     this.isLoading = false,
+    this.elapsedMs,
   }) : timestamp = timestamp ?? DateTime.now();
 
   factory IaMessage.user(String text, {bool isVoice = false}) => IaMessage(
@@ -90,11 +92,12 @@ class IaMessage {
         sourceAction: sourceAction,
       );
 
-  factory IaMessage.pensando(String mensaje, {Map<String, dynamic>? actionJson}) => IaMessage(
+  factory IaMessage.pensando(String mensaje, {Map<String, dynamic>? actionJson, int? elapsedMs}) => IaMessage(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         role: MessageRole.pensando,
         text: mensaje,
         actionJson: actionJson,
+        elapsedMs: elapsedMs,
       );
 
   Map<String, dynamic> toJson() => {

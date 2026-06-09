@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from auth import check_role_access
-from http_utils import build_response, error_response, parse_json_body, resolve_table_name
+from http_utils import build_response, error_response, parse_json_body, resolve_table_name, scan_all
 from tenant_utils import resolve_tenant_id, item_belongs_to_tenant
 
 # Inicializar cliente DynamoDB
@@ -124,8 +124,7 @@ def crear_cliente(data, tenant_id):
 
 def listar_clientes(tenant_id):
     try:
-        response_obj = table.scan(Limit=100)
-        clientes = to_json_safe(response_obj.get('Items', []))
+        clientes = to_json_safe(scan_all(table))
         clientes = [c for c in clientes if item_belongs_to_tenant(c, tenant_id)]
 
         return build_response(200, {

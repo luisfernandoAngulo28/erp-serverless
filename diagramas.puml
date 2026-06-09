@@ -1,0 +1,394 @@
+@startuml Arquitectura_General
+!theme plain
+skinparam backgroundColor #13131F
+skinparam defaultFontColor #E0E0E0
+skinparam defaultFontSize 12
+skinparam ArrowColor #6C63FF
+skinparam ArrowThickness 1.5
+
+skinparam rectangle {
+  BackgroundColor #1E1E2E
+  BorderColor #6C63FF
+  FontColor #E0E0E0
+}
+skinparam database {
+  BackgroundColor #1E1E2E
+  BorderColor #03DAC6
+  FontColor #E0E0E0
+}
+skinparam cloud {
+  BackgroundColor #1E1E2E
+  BorderColor #FF6B6B
+  FontColor #E0E0E0
+}
+skinparam component {
+  BackgroundColor #2A2A3E
+  BorderColor #6C63FF
+  FontColor #E0E0E0
+}
+skinparam node {
+  BackgroundColor #1E1E2E
+  BorderColor #8A8AA0
+  FontColor #E0E0E0
+}
+
+title ERP Serverless — Arquitectura General
+
+actor "Usuario\n(PyME)" as user
+
+node "Smartphone Android" {
+  component "Flutter App" as app
+  component "Whisper.cpp\n(ggml-base.bin)\nVoz → Texto" as whisper
+  component "Qwen2.5 / Gemma\n(GGUF on-device)\nLLM local" as llm
+  component "ReAct Engine\n(Reasoning + Acting)" as react
+}
+
+rectangle "AWS Cloud" {
+  rectangle "API Gateway\n(HTTP API)" as apigw
+
+  rectangle "Lambda Functions" {
+    component "ventas.py" as lv
+    component "productos.py" as lp
+    component "inventario.py" as li
+    component "compras.py" as lc
+    component "clientes.py" as lcl
+  }
+
+  database "DynamoDB\n(multi-tenant)\ntenantId en cada ítem" as dynamo
+}
+
+cloud "Servicios Externos" {
+  component "Google Gemini API\n(modo cloud)" as gemini
+  component "Ollama\n(modo local PC)" as ollama
+}
+
+user --> app : voz / texto
+app --> whisper : audio WAV 16kHz
+whisper --> app : texto transcrito
+app --> react : prompt del usuario
+react --> llm : razonamiento on-device
+react --> apigw : tool calls HTTP
+apigw --> lv
+apigw --> lp
+apigw --> li
+apigw --> lc
+apigw --> lcl
+lv --> dynamo
+lp --> dynamo
+li --> dynamo
+lc --> dynamo
+lcl --> dynamo
+apigw --> react : JSON respuesta
+react --> app : respuesta final
+
+app ..> gemini : modo Gemini (nube)
+app ..> ollama : modo Ollama (PC local)
+
+note right of llm
+  4 modos intercambiables
+  (Strategy Pattern):
+  • On-device (Qwen2.5/Gemma)
+  • Gemini Cloud
+  • Ollama local
+  • Parser simple
+end note
+
+note right of dynamo
+  Cada tabla tiene tenantId
+  para aislar datos por empresa.
+  Sin servidor, escala a 0
+  cuando no hay uso.
+end note
+
+@enduml
+
+' ─────────────────────────────────────────────────────────────────────────────
+
+@startuml Flujo_IA_ReAct
+!theme plain
+skinparam backgroundColor #13131F
+skinparam defaultFontColor #E0E0E0
+skinparam defaultFontSize 11
+skinparam ArrowColor #6C63FF
+skinparam ArrowThickness 1.5
+skinparam SequenceBoxBackgroundColor #1E1E2E
+skinparam SequenceBoxBorderColor #6C63FF
+skinparam SequenceLifeLineBorderColor #8A8AA0
+skinparam SequenceParticipantBackgroundColor #2A2A3E
+skinparam SequenceParticipantBorderColor #6C63FF
+skinparam SequenceParticipantFontColor #E0E0E0
+skinparam NoteBackgroundColor #2A2A3E
+skinparam NoteBorderColor #03DAC6
+
+title Flujo ReAct — "Registra venta de 3 laptops para Juan Pérez"
+
+actor Usuario as U
+participant "WhisperService\n(VAD + STT)" as W
+participant "IaService\n(ReAct loop)" as IA
+participant "OnDeviceLlm\n(Qwen2.5 GGUF)" as LLM
+participant "ToolActionExecutor\n(Strategy)" as EX
+participant "API Gateway\n+ Lambda" as API
+database "DynamoDB" as DB
+
+U -> W : [habla] "Registra venta\nde 3 laptops para Juan"
+note over W
+  VAD detecta silencio
+  después de 1400ms →
+  detiene grabación auto
+end note
+W -> W : noise gate:\n¿volumenPico > 0.05?
+W -> LLM : transcribir(wav, lang=es)
+LLM --> W : "Registra venta de 3 laptops para Juan"
+W --> IA : texto transcrito
+
+IA -> LLM : **Thought:** analizar intención
+note over LLM
+  System prompt pre-warmed
+  en KV cache (prewarm al inicio)
+  nCtx=512 → inferencia ~60% más rápida
+end note
+LLM --> IA : **Action:** venta.registrar\n{producto:"laptop", cantidad:3,\n clienteNombre:"Juan"}
+
+IA -> EX : dispatch("venta", "registrar", payload)
+EX -> API : GET /productos (buscar laptop)
+API -> DB : Scan productos
+DB --> API : [{id, nombre:"Laptop", stock:10, ...}]
+API --> EX : producto encontrado
+
+EX -> API : GET /clientes (buscar Juan)
+API -> DB : Scan clientes
+DB --> API : [{id, nombre:"Juan", apellido:"Pérez"}]
+API --> EX : cliente encontrado
+
+EX -> API : POST /ventas\n{clienteId, productos:[{id,cantidad:3}]}
+API -> DB : put_item(venta)\nupdate_item(stock -3)\nConditionExpression: stock >= 3
+DB --> API : venta creada
+API --> EX : {ventaId, total, estado}
+
+EX --> IA : ToolActionResult.ok("✅ Venta registrada")
+
+IA -> LLM : **Observation:** éxito → generar respuesta
+LLM --> IA : "✅ Venta de 3 Laptops para Juan Pérez\nregistrada. Total: $X"
+IA --> U : respuesta final
+
+@enduml
+
+' ─────────────────────────────────────────────────────────────────────────────
+
+@startuml Estructura_Mobile_SOLID
+!theme plain
+skinparam backgroundColor #13131F
+skinparam defaultFontColor #E0E0E0
+skinparam defaultFontSize 11
+skinparam ArrowColor #6C63FF
+skinparam ArrowThickness 1.5
+skinparam ClassBackgroundColor #1E1E2E
+skinparam ClassBorderColor #6C63FF
+skinparam ClassFontColor #E0E0E0
+skinparam InterfaceBackgroundColor #2A2A3E
+skinparam InterfaceBorderColor #03DAC6
+skinparam InterfaceFontColor #E0E0E0
+skinparam NoteBackgroundColor #2A2A3E
+skinparam NoteBorderColor #03DAC6
+
+title Arquitectura Mobile — SOLID + Strategy Pattern
+
+package "Screens" #1A1A2E {
+  class IaChatScreen {
+    - _whisper: WhisperService
+    - _whisperSilencio: bool
+    + _inicializarWhisper()
+    + _escucharWhisper()
+    + _transcribirUltimaGrabacion()
+  }
+}
+
+package "Services — IA" #1A1A2E {
+  class IaService {
+    + modoActivo: IaMode
+    + warmUp()
+    + procesarMensaje(texto): String
+    - _llamarGemini()
+    - _llamarOllama()
+    - _llamarOnDevice()
+    - _extraerJson()
+  }
+
+  enum IaMode {
+    parser
+    onDevice
+    ollama
+    gemini
+  }
+
+  class OnDeviceLlmService {
+    - _llamaParent: LlamaParent
+    - _prewarmed: bool
+    - nCtx: 512
+    + inicializar()
+    + prewarmCache(prefix)
+    + generar(prompt): String
+  }
+
+  class WhisperService {
+    - _umbralSilencio: 0.08
+    - _duracionSilencio: 1400ms
+    - _umbralRuido: 0.05
+    + onSilencioDetectado: callback
+    + iniciarGrabacion()
+    + detenerGrabacion()
+    + transcribir(ruta): String?
+  }
+}
+
+package "Tool Executor — Strategy Pattern" #1A1A2E {
+  interface BaseToolExecutor <<interface>> {
+    + ejecutar(action, payload): ToolActionResult
+  }
+  note right of BaseToolExecutor
+    Principio O: abierto a extensión,
+    cerrado a modificación.
+    Principio D: IaService depende
+    de la abstracción, no de
+    implementaciones concretas.
+  end note
+
+  class ToolActionExecutor {
+    - _executors: Map<String, BaseToolExecutor>
+    + ejecutar(tool, action, payload)
+    + registrar(nombre, executor)
+  }
+
+  class VentaExecutor {
+    - _ventas: VentasService
+    - _productos: IProductosService
+    - _clientes: IClientesService
+  }
+
+  class ProductoExecutor
+  class ClienteExecutor
+  class InventarioExecutor
+  class CompraExecutor
+  class ReporteExecutor
+}
+
+package "Interfaces — Principio D" #1A1A2E {
+  interface IProductosService <<interface>> {
+    + listar(): List<Producto>
+  }
+  interface IClientesService <<interface>> {
+    + listar(): List<Cliente>
+  }
+}
+
+package "HTTP Services" #1A1A2E {
+  class VentasService
+  class ProductosService
+  class ClientesService
+  class InventarioService
+  class ComprasService
+}
+
+IaChatScreen --> IaService : usa globalIaService\n(singleton)
+IaChatScreen --> WhisperService : _whisper
+IaService --> OnDeviceLlmService : modo onDevice
+IaService --> ToolActionExecutor : ejecuta tools
+IaService --> IaMode
+
+ToolActionExecutor o-- BaseToolExecutor : registra
+VentaExecutor ..|> BaseToolExecutor
+ProductoExecutor ..|> BaseToolExecutor
+ClienteExecutor ..|> BaseToolExecutor
+InventarioExecutor ..|> BaseToolExecutor
+CompraExecutor ..|> BaseToolExecutor
+ReporteExecutor ..|> BaseToolExecutor
+
+VentaExecutor --> IProductosService
+VentaExecutor --> IClientesService
+VentaExecutor --> VentasService
+
+ProductosService ..|> IProductosService
+ClientesService ..|> IClientesService
+
+@enduml
+
+' ─────────────────────────────────────────────────────────────────────────────
+
+@startuml VAD_Prewarm_Flow
+!theme plain
+skinparam backgroundColor #13131F
+skinparam defaultFontColor #E0E0E0
+skinparam defaultFontSize 11
+skinparam ArrowColor #6C63FF
+skinparam ArrowThickness 1.5
+skinparam ActivityBackgroundColor #1E1E2E
+skinparam ActivityBorderColor #6C63FF
+skinparam ActivityFontColor #E0E0E0
+skinparam NoteBackgroundColor #2A2A3E
+skinparam NoteBorderColor #FF6B6B
+skinparam PartitionBackgroundColor #13131F
+skinparam PartitionBorderColor #8A8AA0
+
+title Pipeline de Voz + Prewarm del modelo
+
+|App Startup|
+start
+:main() lanza app;
+fork
+  :UI carga\nHomeScreen;
+fork again
+  :globalIaService.warmUp()\n[fire-and-forget];
+  note right
+    Corre en background
+    mientras el usuario
+    navega la app
+  end note
+  :OnDeviceLlmService.inicializar()\n→ carga GGUF desde disco;
+  :prewarmCache(systemPrompt[:300])\n→ puebla KV cache;
+  note right
+    nCtx=512 → init ~75% más rápido
+    KV cache pre-poblada con
+    el system prompt estático
+  end note
+  :modelo listo ✅;
+end fork
+
+|Usuario habla|
+:toca botón 🎤;
+:WhisperService.iniciarGrabacion()\nWAV 16kHz mono;
+:_iniciarMonitoreoVolumen()\ncada 100ms;
+
+repeat
+  :leer amplitud;
+  if (volumen >= 0.08?) then (sí — voz)
+    :_ultimaVoz = now\n_vocDetectada = true;
+  else (no — silencio)
+    if (_vocDetectada &&\nsilencio >= 1400ms?) then (sí)
+      :timer.cancel();
+      :detenerGrabacion() → flush WAV;
+      :onSilencioDetectado();
+      break
+    endif
+  endif
+repeat while (grabando?) is (sí)
+
+|Transcripción + LLM|
+if (_volumenPico < 0.05?) then (sí — solo ruido)
+  :return null\n(noise gate);
+  stop
+else (no — hay voz real)
+  :Whisper.transcribe(wav, lang=es);
+  :texto transcrito;
+endif
+
+:IaService.procesarMensaje(texto);
+note right
+  KV cache ya tiene el system prompt →
+  solo procesa el mensaje del usuario
+  → ~40-60% más rápido que sin prewarm
+end note
+:ReAct loop → tool calls → respuesta;
+:mostrar en chat;
+stop
+
+@enduml

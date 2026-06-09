@@ -1,11 +1,16 @@
 import os
+import logging
 import boto3
 import uuid
 from datetime import datetime
 from decimal import Decimal
 from auth import check_role_access
-from http_utils import build_response, error_response, parse_json_body, resolve_table_name
+from botocore.exceptions import ClientError
+from http_utils import build_response, error_response, parse_json_body, resolve_table_name, to_json_safe, scan_all
 from tenant_utils import resolve_tenant_id, item_belongs_to_tenant
+
+logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv('LOG_LEVEL', 'INFO').upper())
 
 
 dynamodb_endpoint = os.getenv('AWS_ENDPOINT_URL_DYNAMODB')
@@ -18,16 +23,6 @@ inventario_table_name = resolve_table_name(os.getenv('INVENTARIO_TABLE'), 'inven
 compras_table = dynamodb.Table(compras_table_name)
 productos_table = dynamodb.Table(productos_table_name)
 inventario_table = dynamodb.Table(inventario_table_name)
-
-
-def to_json_safe(value):
-    if isinstance(value, list):
-        return [to_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {k: to_json_safe(v) for k, v in value.items()}
-    if isinstance(value, Decimal):
-        return int(value) if value % 1 == 0 else float(value)
-    return value
 
 
 def lambda_handler(event, context):
@@ -46,7 +41,9 @@ def lambda_handler(event, context):
         if tenant_error:
             return error_response(400, tenant_error)
 
-        if http_method == 'POST' and path == '/compras':
+        if http_method == 'OPTIONS':
+            return response(200, {'mensaje': 'ok'})
+        elif http_method == 'POST' and path == '/compras':
             denied = check_role_access(event, ['admin'])
             if denied:
                 return error_response(403, denied)
@@ -72,7 +69,7 @@ def lambda_handler(event, context):
             return error_response(404, 'Ruta no encontrada')
 
     except Exception as e:
-        print(f"Error general compras: {str(e)}")
+        logger.exception('Error general compras')
         return error_response(500, 'Error interno del servidor')
 
 
@@ -151,8 +148,8 @@ def crear_compra(data, tenant_id):
             'compra': to_json_safe(compra)
         })
 
-    except Exception as e:
-        print(f"Error al crear compra: {str(e)}")
+    except Exception:
+        logger.exception('Error al crear compra')
         return response(500, {'error': 'Error al crear orden de compra'})
 
 
@@ -162,8 +159,7 @@ def listar_compras(tenant_id):
     Lista todas las ordenes de compra.
     """
     try:
-        resultado = compras_table.scan(Limit=200)
-        compras = to_json_safe(resultado.get('Items', []))
+        compras = to_json_safe(scan_all(compras_table))
         compras = [c for c in compras if item_belongs_to_tenant(c, tenant_id)]
         compras = sorted(compras, key=lambda x: x.get('fecha', ''), reverse=True)
 
@@ -172,8 +168,8 @@ def listar_compras(tenant_id):
             'compras': compras
         })
 
-    except Exception as e:
-        print(f"Error al listar compras: {str(e)}")
+    except Exception:
+        logger.exception('Error al listar compras')
         return response(500, {'error': 'Error al listar compras'})
 
 
@@ -191,8 +187,8 @@ def obtener_compra(compra_id, tenant_id):
 
         return response(200, {'compra': to_json_safe(resultado['Item'])})
 
-    except Exception as e:
-        print(f"Error al obtener compra: {str(e)}")
+    except Exception:
+        logger.exception('Error al obtener compra')
         return response(500, {'error': 'Error al obtener compra'})
 
 
@@ -240,8 +236,8 @@ def actualizar_estado_compra(compra_id, data, tenant_id):
             'compra': to_json_safe(actualizada['Attributes'])
         })
 
-    except Exception as e:
-        print(f"Error al actualizar estado de compra: {str(e)}")
+    except Exception:
+        logger.exception('Error al actualizar estado de compra')
         return response(500, {'error': 'Error al actualizar estado de compra'})
 
 
@@ -287,14 +283,24 @@ def recibir_mercancia(compra_id, data, tenant_id):
             stock_anterior = int(producto.get('stock', 0))
             stock_nuevo = stock_anterior + cantidad
 
-            productos_table.update_item(
-                Key={'id': producto_id},
-                UpdateExpression='SET stock = :stock, fechaActualizacion = :fecha',
-                ExpressionAttributeValues={
-                    ':stock': stock_nuevo,
-                    ':fecha': ahora
-                }
-            )
+            try:
+                productos_table.update_item(
+                    Key={'id': producto_id},
+                    UpdateExpression='SET stock = :stock_nuevo, fechaActualizacion = :fecha',
+                    ConditionExpression='stock = :stock_anterior',
+                    ExpressionAttributeValues={
+                        ':stock_nuevo': stock_nuevo,
+                        ':stock_anterior': stock_anterior,
+                        ':fecha': ahora,
+                    }
+                )
+            except ClientError as e:
+                if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                    return response(409, {
+                        'error': 'Stock modificado por otra operación simultánea. Reintenta la recepción.',
+                        'productoId': producto_id,
+                    })
+                raise
 
             movimiento = {
                 'id': str(uuid.uuid4()),
@@ -330,8 +336,8 @@ def recibir_mercancia(compra_id, data, tenant_id):
             'movimientos': to_json_safe(movimientos)
         })
 
-    except Exception as e:
-        print(f"Error al recibir mercancia: {str(e)}")
+    except Exception:
+        logger.exception('Error al recibir mercancia')
         return response(500, {'error': 'Error al recibir mercancia'})
 
 

@@ -38,15 +38,32 @@ class WhisperService {
   static WhisperModel? _modelCache;
   static String? _modelDirCache;
 
+  // ── Umbrales VAD ──────────────────────────────────────────────────────────
+  /// Volumen normalizado [0-1] por debajo del cual se considera silencio.
+  static const double _umbralSilencio = 0.08;
+  /// Tiempo continuo de silencio antes de detener automáticamente.
+  static const Duration _duracionSilencio = Duration(milliseconds: 1400);
+  /// Volumen mínimo que debe alcanzarse para considerar que hay voz real.
+  /// Evita transcribir grabaciones con solo ruido de fondo.
+  static const double _umbralRuido = 0.05;
+
   // ── Grabación ─────────────────────────────────────────────────────────────
   final AudioRecorder _recorder = AudioRecorder();
   bool _grabando = false;
   String? _archivoTemporal;
 
+  // Estado interno VAD
+  DateTime? _ultimaVoz;         // última vez que superó el umbral de silencio
+  bool _vocDetectada = false;   // true si alguna vez se detectó voz real
+  double _volumenPico = 0.0;    // pico de volumen en la grabación actual
+
   bool get estaGrabando => _grabando;
+  String? get archivoTemporal => _archivoTemporal;
 
   void Function(bool grabando)? onEstadoGrabacion;
   void Function(double volumen)? onVolumen;
+  /// Llamado cuando el VAD detecta silencio y detiene la grabación automáticamente.
+  void Function()? onSilencioDetectado;
 
   // ── Detección y preparación del modelo ───────────────────────────────────
 
@@ -117,14 +134,19 @@ class WhisperService {
       if (!concedido) return false;
     }
 
+    // Resetear estado VAD
+    _ultimaVoz = DateTime.now();
+    _vocDetectada = false;
+    _volumenPico = 0.0;
+
     final dir = await getTemporaryDirectory();
     _archivoTemporal =
         '${dir.path}/whisper_input_${DateTime.now().millisecondsSinceEpoch}.wav';
-
+    // whisper.cpp requiere WAV 16kHz mono
     await _recorder.start(
       const RecordConfig(
         encoder: AudioEncoder.wav,
-        sampleRate: 16000, // whisper.cpp opera a 16kHz
+        sampleRate: 16000,
         numChannels: 1,
         bitRate: 128000,
       ),
@@ -166,8 +188,29 @@ class WhisperService {
       }
       try {
         final amp = await _recorder.getAmplitude();
-        final normalizado = ((amp.current + 60) / 60).clamp(0.0, 1.0);
-        onVolumen?.call(normalizado);
+        final volumen = ((amp.current + 60) / 60).clamp(0.0, 1.0);
+        onVolumen?.call(volumen);
+
+        // Actualizar pico de volumen (para noise gate)
+        if (volumen > _volumenPico) _volumenPico = volumen;
+
+        if (volumen >= _umbralSilencio) {
+          // Hay voz activa
+          _ultimaVoz = DateTime.now();
+          _vocDetectada = true;
+        } else {
+          // Silencio: comprobar si ya pasó el tiempo umbral
+          final tiempoSilencio = DateTime.now().difference(_ultimaVoz!);
+          if (_vocDetectada && tiempoSilencio >= _duracionSilencio) {
+            timer.cancel();
+            // Detener PRIMERO para que el recorder haga flush del WAV a disco.
+            // Solo después notificar a la UI — así el archivo está completo
+            // cuando _transcribirUltimaGrabacion() lo lea.
+            if (!_grabando) return; // usuario ya detuvo manualmente
+            await detenerGrabacion();
+            onSilencioDetectado?.call();
+          }
+        }
       } catch (_) {}
     });
   }
@@ -175,9 +218,13 @@ class WhisperService {
   // ── Transcripción local ───────────────────────────────────────────────────
 
   /// Transcribe [rutaArchivo] con el modelo .ggml local (sin internet).
+  /// Retorna null si el audio no supera el umbral de ruido (grabación vacía).
   Future<String?> transcribir(String rutaArchivo) async {
     final archivo = File(rutaArchivo);
     if (!await archivo.exists()) return null;
+
+    // Noise gate: si el pico de volumen nunca superó el umbral, es ruido de fondo
+    if (_volumenPico < _umbralRuido) return null;
 
     final modeloInfo = await _prepararModelo();
     if (modeloInfo == null) {

@@ -5,7 +5,8 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from auth import check_role_access
-from http_utils import build_response, error_response, parse_json_body, resolve_table_name
+from botocore.exceptions import ClientError
+from http_utils import build_response, error_response, parse_json_body, resolve_table_name, to_json_safe, scan_all
 from tenant_utils import resolve_tenant_id, item_belongs_to_tenant
 
 
@@ -23,16 +24,6 @@ clientes_table = dynamodb.Table(clientes_table_name)
 inventario_table = dynamodb.Table(inventario_table_name)
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv('LOG_LEVEL', 'INFO').upper())
-
-
-def to_json_safe(value):
-    if isinstance(value, list):
-        return [to_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {k: to_json_safe(v) for k, v in value.items()}
-    if isinstance(value, Decimal):
-        return int(value) if value % 1 == 0 else float(value)
-    return value
 
 
 def lambda_handler(event, context):
@@ -156,11 +147,24 @@ def crear_venta(data, tenant_id):
 
             stock_nuevo = stock_actual - cantidad
 
-            productos_table.update_item(
-                Key={'id': producto_id},
-                UpdateExpression='SET stock = :stock, fechaActualizacion = :fecha',
-                ExpressionAttributeValues={':stock': stock_nuevo, ':fecha': ahora}
-            )
+            try:
+                productos_table.update_item(
+                    Key={'id': producto_id},
+                    UpdateExpression='SET stock = :stock_nuevo, fechaActualizacion = :fecha',
+                    ConditionExpression='stock = :stock_actual',
+                    ExpressionAttributeValues={
+                        ':stock_nuevo': stock_nuevo,
+                        ':stock_actual': stock_actual,
+                        ':fecha': ahora,
+                    }
+                )
+            except ClientError as e:
+                if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                    return response(409, {
+                        'error': 'Stock modificado por otra operación simultánea. Reintenta la venta.',
+                        'productoId': producto_id,
+                    })
+                raise
 
             movimiento = {
                 'id': str(uuid.uuid4()),
@@ -216,8 +220,7 @@ def crear_venta(data, tenant_id):
 
 def listar_ventas(tenant_id):
     try:
-        resultado = ventas_table.scan(Limit=200)
-        ventas = to_json_safe(resultado.get('Items', []))
+        ventas = to_json_safe(scan_all(ventas_table))
         ventas = [v for v in ventas if item_belongs_to_tenant(v, tenant_id)]
         ventas = sorted(ventas, key=lambda x: x.get('fecha', ''), reverse=True)
 
@@ -331,8 +334,7 @@ def reporte_ventas(tenant_id):
     Resumen simple de ventas.
     """
     try:
-        resultado = ventas_table.scan(Limit=500)
-        ventas = to_json_safe(resultado.get('Items', []))
+        ventas = to_json_safe(scan_all(ventas_table))
         ventas = [v for v in ventas if item_belongs_to_tenant(v, tenant_id)]
 
         total_ventas = len(ventas)

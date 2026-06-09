@@ -1,4 +1,31 @@
 import json
+from decimal import Decimal
+
+
+def to_json_safe(value):
+    """Convierte Decimal de DynamoDB a int/float para que json.dumps no falle."""
+    if isinstance(value, list):
+        return [to_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {k: to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, Decimal):
+        return int(value) if value % 1 == 0 else float(value)
+    return value
+
+
+def scan_all(table, **kwargs):
+    """Recorre todas las páginas de un DynamoDB Scan usando LastEvaluatedKey.
+    Devuelve la lista completa de items sin el límite de 200/100 por página."""
+    items = []
+    kwargs.pop('Limit', None)  # ignorar cualquier Limit heredado
+    while True:
+        result = table.scan(**kwargs)
+        items.extend(result.get('Items', []))
+        last_key = result.get('LastEvaluatedKey')
+        if not last_key:
+            break
+        kwargs['ExclusiveStartKey'] = last_key
+    return items
 
 
 def build_response(status_code, body):

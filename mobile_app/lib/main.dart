@@ -2,17 +2,28 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'screens/home_screen.dart';
+import 'services/ia_service.dart';
+
+// Instancia global del servicio IA — inicializada en main() para que el
+// prewarm comience en background mientras el usuario ve la pantalla de inicio.
+final globalIaService = IaService();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // llama_cpp_dart no requiere inicialización global — el modelo GGUF
-  // se carga lazily en OnDeviceLlmService cuando el usuario lo selecciona.
+
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: Brightness.light,
     ),
   );
+
+  // Prewarm en background: el modelo empieza a cargarse mientras el usuario
+  // ve la pantalla de inicio. Cuando llega a la pantalla de IA, el modelo
+  // ya está listo (o avanzado) en lugar de esperar al primer mensaje.
+  globalIaService.modoActivo = IaMode.onDevice;
+  globalIaService.warmUp(); // fire-and-forget intencional
+
   runApp(const ErpApp());
 }
 
@@ -54,7 +65,7 @@ class ErpApp extends StatelessWidget {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
             side: BorderSide(
-              color: Colors.white.withOpacity(0.08),
+              color: Colors.white.withValues(alpha: 0.08),
               width: 1,
             ),
           ),

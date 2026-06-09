@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 from auth import check_role_access
-from http_utils import build_response, error_response, parse_json_body, resolve_table_name
+from http_utils import build_response, error_response, parse_json_body, resolve_table_name, to_json_safe, scan_all
 from tenant_utils import resolve_tenant_id, item_belongs_to_tenant
 
 
@@ -19,16 +19,6 @@ productos_table = dynamodb.Table(productos_table_name)
 inventario_table = dynamodb.Table(inventario_table_name)
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv('LOG_LEVEL', 'INFO').upper())
-
-
-def to_json_safe(value):
-    if isinstance(value, list):
-        return [to_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {k: to_json_safe(v) for k, v in value.items()}
-    if isinstance(value, Decimal):
-        return int(value) if value % 1 == 0 else float(value)
-    return value
 
 
 def lambda_handler(event, context):
@@ -79,8 +69,7 @@ def listar_inventario(tenant_id):
     Devuelve el stock actual de todos los productos.
     """
     try:
-        resultado = productos_table.scan(Limit=200)
-        productos = to_json_safe(resultado.get('Items', []))
+        productos = to_json_safe(scan_all(productos_table))
         productos = [p for p in productos if item_belongs_to_tenant(p, tenant_id)]
 
         inventario = []
@@ -224,8 +213,7 @@ def listar_movimientos(tenant_id):
     Devuelve historial de movimientos.
     """
     try:
-        resultado = inventario_table.scan(Limit=200)
-        movimientos = to_json_safe(resultado.get('Items', []))
+        movimientos = to_json_safe(scan_all(inventario_table))
         movimientos = [m for m in movimientos if item_belongs_to_tenant(m, tenant_id)]
         movimientos = sorted(movimientos, key=lambda x: x.get('fecha', ''), reverse=True)
 
@@ -245,10 +233,12 @@ def alertas_stock_bajo(query_params, tenant_id):
     Lista productos con stock bajo.
     """
     try:
-        min_stock = int(query_params.get('minStock', 5))
+        try:
+            min_stock = int(query_params.get('minStock', 5))
+        except (ValueError, TypeError):
+            return response(400, {'error': 'El parámetro minStock debe ser un número entero'})
 
-        resultado = productos_table.scan(Limit=200)
-        productos = to_json_safe(resultado.get('Items', []))
+        productos = to_json_safe(scan_all(productos_table))
         productos = [p for p in productos if item_belongs_to_tenant(p, tenant_id)]
 
         alertas = []
